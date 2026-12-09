@@ -5,10 +5,11 @@ import { defineTool, type ApiClient, type ServiceDefinition } from './types'
 
 const API = 'https://www.googleapis.com/drive/v3/files'
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files'
-const FIELDS = 'id,name,mimeType,modifiedTime,size,webViewLink,parents,owners(emailAddress),driveId'
+const FIELDS = 'id,name,mimeType,modifiedTime,size,webViewLink,parents,owners(emailAddress),driveId,shortcutDetails(targetId,targetMimeType)'
 // My Drive and shared drives alike.
 const ALL_DRIVES = 'supportsAllDrives=true'
 const FOLDER = 'application/vnd.google-apps.folder'
+const SHORTCUT = 'application/vnd.google-apps.shortcut'
 const MAX_CHARS_DEFAULT = 50_000
 const MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
 
@@ -22,6 +23,7 @@ interface DriveFile {
   parents?: string[]
   owners?: { emailAddress: string }[]
   driveId?: string
+  shortcutDetails?: { targetId?: string; targetMimeType?: string }
 }
 
 /** Google's own formats and what they are exported to as text. */
@@ -43,10 +45,19 @@ const KINDS: Record<string, string> = {
 const isText = (mime: string): boolean =>
   mime.startsWith('text/') || /json|xml|csv|javascript|yaml|markdown|x-sh|sql/.test(mime)
 
+/**
+ * A shortcut (e.g. to a folder someone shared) stands for its target: its id is the target's, so
+ * listing or reading it just works.
+ */
 const summarize = (f: DriveFile) => ({
-  id: f.id,
-  name: f.name,
-  type: KINDS[f.mimeType] ?? f.mimeType,
+  ...(f.mimeType === SHORTCUT && f.shortcutDetails?.targetId
+    ? {
+        id: f.shortcutDetails.targetId,
+        name: f.name,
+        type: KINDS[f.shortcutDetails.targetMimeType ?? ''] ?? f.shortcutDetails.targetMimeType,
+        shortcut: true
+      }
+    : { id: f.id, name: f.name, type: KINDS[f.mimeType] ?? f.mimeType }),
   modified: f.modifiedTime,
   ...(f.size ? { bytes: Number(f.size) } : {}),
   link: f.webViewLink,
@@ -86,10 +97,10 @@ function noNewFiles(api: ApiClient): void {
 }
 
 /** Whether a file is the folder or somewhere below it, following parents up. */
-export async function isInside(api: ApiClient, id: string, root: string, cache = new Map<string, string[]>()): Promise<boolean> {
+async function insideAny(api: ApiClient, id: string, roots: Set<string>, cache: Map<string, string[]>): Promise<boolean> {
   let level = [id]
   for (let depth = 0; depth < 30 && level.length; depth++) {
-    if (level.includes(root)) return true
+    if (level.some((l) => roots.has(l))) return true
     const next: string[] = []
     for (const current of level) {
       let parents = cache.get(current)
@@ -104,6 +115,50 @@ export async function isInside(api: ApiClient, id: string, root: string, cache =
   }
   return false
 }
+
+/**
+ * A check whether files are the folder (or file) the account is limited to, or somewhere below it.
+ * Folders linked into it by a shortcut, e.g. a shared folder, count as inside, as they do in Drive.
+ */
+export function insideCheck(api: ApiClient, root: string): (id: string) => Promise<boolean> {
+  const cache = new Map<string, string[]>()
+  const roots = new Set([root])
+  let linked: Promise<void> | null = null
+  // Shortcuts to folders anywhere in the user's Drive; those inside the limit add their targets.
+  const addLinkedFolders = async () => {
+    const params = new URLSearchParams({
+      q: `mimeType = ${q(SHORTCUT)} and trashed = false`,
+      fields: 'files(id,parents,shortcutDetails(targetId,targetMimeType))',
+      pageSize: '1000',
+      includeItemsFromAllDrives: 'true',
+      supportsAllDrives: 'true',
+      corpora: 'allDrives'
+    })
+    const res = await api.json<{ files: DriveFile[] }>(`${API}?${params}`).catch(() => ({ files: [] as DriveFile[] }))
+    const shortcuts = res.files.filter((s) => s.shortcutDetails?.targetId && s.shortcutDetails.targetMimeType === FOLDER)
+    for (const s of shortcuts) cache.set(s.id, s.parents ?? [])
+    // Shortcuts inside linked folders count too, so repeat until nothing new is added.
+    for (let round = 0; round < 5; round++) {
+      let added = false
+      for (const s of shortcuts) {
+        const target = s.shortcutDetails!.targetId!
+        if (!roots.has(target) && (await insideAny(api, s.id, roots, cache))) {
+          roots.add(target)
+          added = true
+        }
+      }
+      if (!added) break
+    }
+  }
+  return async (id) => {
+    if (await insideAny(api, id, roots, cache)) return true
+    linked ??= addLinkedFolders()
+    await linked
+    return roots.size > 1 && insideAny(api, id, roots, cache)
+  }
+}
+
+export const isInside = (api: ApiClient, id: string, root: string): Promise<boolean> => insideCheck(api, root)(id)
 
 async function requireInside(api: ApiClient, id: string): Promise<void> {
   const root = rootOf(api)
@@ -142,30 +197,37 @@ export async function driveBrowse(
   }
   const where = parentId === SHARED_WITH_ME ? 'sharedWithMe = true' : `${q(parentId)} in parents`
   const types = accept === 'folder' ? [FOLDER] : fileTypes ? [FOLDER, ...fileTypes] : null
-  const typeFilter = types ? ` and (${types.map((t) => `mimeType = ${q(t)}`).join(' or ')})` : ''
+  const typeFilter = types ? ` and (${[...types, SHORTCUT].map((t) => `mimeType = ${q(t)}`).join(' or ')})` : ''
   const params = new URLSearchParams({
     q: `${where}${typeFilter} and trashed = false`,
-    fields: 'files(id,name,mimeType)',
+    fields: 'files(id,name,mimeType,shortcutDetails(targetId,targetMimeType))',
     pageSize: '300',
     orderBy: 'folder,name',
     includeItemsFromAllDrives: 'true',
     supportsAllDrives: 'true',
     corpora: 'allDrives'
   })
-  const res = await api.json<{ files: { id: string; name: string; mimeType: string }[] }>(`${API}?${params}`)
-  return res.files.map((f) =>
-    f.mimeType === FOLDER
-      ? { id: f.id, label: f.name, hasChildren: true, kind: 'folder' as const, selectable: accept !== 'file' }
-      : { id: f.id, label: f.name, kind: 'file' as const }
-  )
+  const res = await api.json<{ files: DriveFile[] }>(`${API}?${params}`)
+  return res.files.flatMap((f): SettingOption[] => {
+    // A shortcut shows as what it points to, e.g. a shared folder linked into this one.
+    const target = f.mimeType === SHORTCUT ? f.shortcutDetails : undefined
+    if (f.mimeType === SHORTCUT && !target?.targetId) return []
+    const id = target?.targetId ?? f.id
+    const mime = target?.targetMimeType ?? f.mimeType
+    if (mime === FOLDER) return [{ id, label: f.name, hasChildren: true, kind: 'folder', selectable: accept !== 'file' }]
+    if (accept === 'folder' || (types && !types.includes(mime))) return []
+    return [{ id, label: f.name, kind: 'file' }]
+  })
 }
 
 /** Looks up one file or folder by id, e.g. from a pasted link. */
 export async function driveResolve(api: ApiClient, id: string): Promise<SettingOption> {
-  const file = await api.json<{ id: string; name: string; mimeType: string }>(
-    `${API}/${encodeURIComponent(id)}?fields=id,name,mimeType&${ALL_DRIVES}`
+  const file = await api.json<DriveFile>(
+    `${API}/${encodeURIComponent(id)}?fields=id,name,mimeType,shortcutDetails(targetId,targetMimeType)&${ALL_DRIVES}`
   )
-  return { id: file.id, label: file.name, kind: file.mimeType === FOLDER ? 'folder' : 'file' }
+  const target = file.mimeType === SHORTCUT ? file.shortcutDetails : undefined
+  const mime = target?.targetMimeType ?? file.mimeType
+  return { id: target?.targetId ?? file.id, label: file.name, kind: mime === FOLDER ? 'folder' : 'file' }
 }
 
 const fileId = z.string().describe('File id from drive_search or drive_list_folder (also the part after /d/ in a Drive link).')
@@ -225,11 +287,11 @@ export const driveService: ServiceDefinition = {
         if (!root || args.folderId) return listFiles(api, parts.join(' and '), args.limit, orderBy)
         // Limited to a folder: search more widely, keep what lies inside it.
         const found = await listFiles(api, parts.join(' and '), 100, orderBy)
-        const cache = new Map<string, string[]>()
+        const check = insideCheck(api, root)
         const inside = []
         for (const file of found.files) {
           if (inside.length >= args.limit) break
-          if (await isInside(api, file.id, root, cache)) inside.push(file)
+          if (await check(file.id)) inside.push(file)
         }
         return { files: inside, limitedTo: api.settings?.folderIdName ?? root }
       }

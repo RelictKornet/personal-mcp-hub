@@ -10,6 +10,24 @@ const MAX_SEARCH_FILES = 2000
 const MAX_MATCHES = 100
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.Trash', '.DS_Store'])
 
+/** Synced cloud drives (Google Drive, OneDrive, Dropbox…), where shortcuts to shared folders point. */
+const CLOUD_STORAGE = join(homedir(), 'Library', 'CloudStorage')
+let cloudReal: Promise<string> | null = null
+
+const isUnder = (base: string, p: string): boolean => {
+  const rel = relative(base, p)
+  return rel === '' || !(rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+}
+
+/**
+ * Links inside the folder may lead into a synced cloud drive, e.g. a shared Google Drive folder
+ * linked into a course folder. Those are followed; links to anywhere else on the Mac are not.
+ */
+async function linkAllowed(real: string): Promise<boolean> {
+  cloudReal ??= realpath(CLOUD_STORAGE).catch(() => CLOUD_STORAGE)
+  return isUnder(await cloudReal, real)
+}
+
 /** "~/Documents/x" for display. */
 export const displayPath = (path: string): string => {
   const home = homedir()
@@ -67,7 +85,7 @@ async function inside(root: string, path: string, mustExist: boolean): Promise<s
   for (;;) {
     try {
       const real = await realpath(existing)
-      if (escapes(real)) throw new Error('Paths must stay inside the folder.')
+      if (escapes(real) && !(await linkAllowed(real))) throw new Error('Paths must stay inside the folder.')
       break
     } catch (error) {
       if ((error as Error).message.startsWith('Paths must')) throw error
@@ -84,7 +102,7 @@ const isProbablyText = (buffer: Buffer): boolean => !buffer.subarray(0, 8000).in
 
 const rel = (root: string, path: string): string => relative(root, path) || '.'
 
-async function walk(root: string, dir: string, recursive: boolean, out: string[], limit: number): Promise<void> {
+async function walk(root: string, dir: string, recursive: boolean, out: string[], limit: number, seen = new Set<string>()): Promise<void> {
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
@@ -97,7 +115,16 @@ async function walk(root: string, dir: string, recursive: boolean, out: string[]
     if (SKIP_DIRS.has(entry.name)) continue
     const full = join(dir, entry.name)
     out.push(full)
-    if (recursive && entry.isDirectory()) await walk(root, full, recursive, out, limit)
+    if (!recursive) continue
+    if (entry.isDirectory()) await walk(root, full, recursive, out, limit, seen)
+    else if (entry.isSymbolicLink()) {
+      // Follow links into cloud drives, each folder once (links can form loops).
+      const real = await realpath(full).catch(() => null)
+      if (!real || seen.has(real) || !(await linkAllowed(real))) continue
+      if (!(await stat(real).catch(() => null))?.isDirectory()) continue
+      seen.add(real)
+      await walk(root, full, recursive, out, limit, seen)
+    }
   }
 }
 
@@ -123,7 +150,8 @@ export const folderService: ServiceDefinition = {
     defineTool({
       name: 'folder_list',
       title: 'List files',
-      description: 'List files and subfolders in a local folder. Paths are relative to the folder.',
+      description:
+        'List files and subfolders in a local folder. Paths are relative to the folder. Links to synced cloud folders (e.g. a shared Google Drive folder) can be opened like subfolders.',
       input: {
         path: z.string().default('').describe('Subfolder, relative to the folder; empty for the folder itself.'),
         recursive: z.boolean().default(false).describe('Include everything in subfolders too.')
@@ -175,7 +203,8 @@ export const folderService: ServiceDefinition = {
     defineTool({
       name: 'folder_search',
       title: 'Search files',
-      description: 'Find files in a local folder whose name or text contains all the given words (case-insensitive).',
+      description:
+        'Find files in a local folder whose name or text contains all the given words (case-insensitive). Files in linked cloud folders (e.g. a shared Google Drive folder) are matched by name only; read them with folder_read.',
       input: {
         query: z.string().min(1).describe('Words to look for.'),
         path: z.string().default('').describe('Subfolder to search in; empty for the whole folder.')
@@ -194,9 +223,11 @@ export const folderService: ServiceDefinition = {
         for (const full of found) {
           if (matches.length >= MAX_MATCHES) break
           const name = rel(root, full)
-          // Symlinks may point outside the folder, so their contents are not searched.
+          // Symlinks may point outside the folder, so their contents are not searched. Files reached
+          // through a link into a cloud drive are matched by name only: reading would download them.
           const info = await lstat(full).catch(() => null)
-          if (!info?.isFile()) {
+          const viaLink = info?.isFile() && !only && !isUnder(root, (await realpath(full).catch(() => full)))
+          if (!info?.isFile() || viaLink) {
             if (words.every((w) => name.toLowerCase().includes(w))) matches.push({ path: name })
             continue
           }
