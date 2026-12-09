@@ -1,0 +1,251 @@
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { z } from 'zod'
+import { defineTool, type ApiClient, type ServiceDefinition } from './types'
+
+const MAX_READ_BYTES = 512 * 1024
+const MAX_LIST = 500
+const MAX_SEARCH_FILES = 2000
+const MAX_MATCHES = 100
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.Trash', '.DS_Store'])
+
+/** "~/Documents/x" for display. */
+export const displayPath = (path: string): string => {
+  const home = homedir()
+  return path === home || path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path
+}
+
+/** Checks a chosen folder (or, with allowFile, a file) and returns its real path. */
+export async function checkFolder(path: string, allowFile = false): Promise<string> {
+  const raw = path.trim().replace(/^~(?=$|\/)/, homedir())
+  if (!raw || !isAbsolute(raw)) throw new Error(allowFile ? 'Choose a folder or file.' : 'Choose a folder.')
+  let real: string
+  try {
+    real = await realpath(raw)
+  } catch {
+    throw new Error(`${path} does not exist.`)
+  }
+  const info = await stat(real)
+  if (!info.isDirectory() && !(allowFile && info.isFile())) throw new Error(`${path} is not a folder.`)
+  if (real === '/' || real === homedir()) throw new Error('Choose a specific folder, not your whole disk or home folder.')
+  return real
+}
+
+const rootOf = (api: ApiClient): string => {
+  const root = api.folder?.()
+  if (!root) throw new Error('This account has no folder.')
+  return root
+}
+
+/** For an account limited to one file: that file, or null for a folder account. */
+async function singleFile(root: string): Promise<string | null> {
+  const info = await stat(root).catch(() => null)
+  return info?.isFile() ? root : null
+}
+
+/** In a one-file account every path must name that file ("" or its name). */
+function onlyTheFile(file: string, path: string): string {
+  const clean = path.replace(/^\/+/, '').trim()
+  if (clean === '' || clean === '.' || clean === basename(file) || clean === file) return file
+  throw new Error(`This account is limited to the file ${basename(file)}.`)
+}
+
+/**
+ * Resolves a path given relative to the account's folder. Paths that leave the folder, also
+ * through symlinks, are refused.
+ */
+async function inside(root: string, path: string, mustExist: boolean): Promise<string> {
+  const target = resolve(root, path.replace(/^\/+/, ''))
+  const escapes = (p: string) => {
+    const rel = relative(root, p)
+    return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+  }
+  if (escapes(target)) throw new Error('Paths must stay inside the folder.')
+  // The deepest part that exists must also be inside after resolving symlinks.
+  let existing = target
+  for (;;) {
+    try {
+      const real = await realpath(existing)
+      if (escapes(real)) throw new Error('Paths must stay inside the folder.')
+      break
+    } catch (error) {
+      if ((error as Error).message.startsWith('Paths must')) throw error
+      if (mustExist) throw new Error(`Not found: ${path}`)
+      const parent = dirname(existing)
+      if (parent === existing) break
+      existing = parent
+    }
+  }
+  return target
+}
+
+const isProbablyText = (buffer: Buffer): boolean => !buffer.subarray(0, 8000).includes(0)
+
+const rel = (root: string, path: string): string => relative(root, path) || '.'
+
+async function walk(root: string, dir: string, recursive: boolean, out: string[], limit: number): Promise<void> {
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name))
+  for (const entry of entries) {
+    if (out.length >= limit) return
+    if (SKIP_DIRS.has(entry.name)) continue
+    const full = join(dir, entry.name)
+    out.push(full)
+    if (recursive && entry.isDirectory()) await walk(root, full, recursive, out, limit)
+  }
+}
+
+export const folderService: ServiceDefinition = {
+  id: 'local-folder',
+  name: 'Local Folder',
+  publisher: 'This Mac',
+  description: 'A folder or file on this Mac: list, read, search and write files, e.g. notes, to-do files or documents.',
+  auth: { type: 'folder' },
+  settings: [
+    {
+      def: {
+        key: 'folder',
+        label: 'Folder or file',
+        description: 'The folder (and everything in it) or the single file on this Mac Claude may use; nothing else.',
+        kind: 'local-path',
+        accept: 'both',
+        emptyLabel: 'Nothing chosen'
+      }
+    }
+  ],
+  tools: [
+    defineTool({
+      name: 'folder_list',
+      title: 'List files',
+      description: 'List files and subfolders in a local folder. Paths are relative to the folder.',
+      input: {
+        path: z.string().default('').describe('Subfolder, relative to the folder; empty for the folder itself.'),
+        recursive: z.boolean().default(false).describe('Include everything in subfolders too.')
+      },
+      readOnly: true,
+      async run({ path, recursive }, api) {
+        const root = rootOf(api)
+        const file = await singleFile(root)
+        if (file) {
+          onlyTheFile(file, path)
+          const info = await stat(file)
+          return { file: displayPath(file), items: [{ path: basename(file), type: 'file', bytes: info.size, modified: info.mtime.toISOString() }] }
+        }
+        const dir = await inside(root, path, true)
+        const found: string[] = []
+        await walk(root, dir, recursive, found, MAX_LIST)
+        const items = await Promise.all(
+          found.map(async (full) => {
+            const info = await stat(full).catch(() => null)
+            return {
+              path: rel(root, full),
+              type: info?.isDirectory() ? 'folder' : 'file',
+              ...(info?.isFile() ? { bytes: info.size } : {}),
+              modified: info?.mtime.toISOString()
+            }
+          })
+        )
+        return { folder: displayPath(root), items, ...(found.length >= MAX_LIST ? { truncated: true } : {}) }
+      }
+    }),
+    defineTool({
+      name: 'folder_read',
+      title: 'Read a file',
+      description: 'Read a text file (up to 512 KB) from a local folder.',
+      input: { path: z.string().describe('File path relative to the folder.') },
+      readOnly: true,
+      async run({ path }, api) {
+        const root = rootOf(api)
+        const only = await singleFile(root)
+        const file = only ? onlyTheFile(only, path) : await inside(root, path, true)
+        const info = await stat(file)
+        if (!info.isFile()) throw new Error(`${path} is not a file.`)
+        const buffer = await readFile(file)
+        if (!isProbablyText(buffer)) throw new Error(`${path} is not a text file (${info.size} bytes).`)
+        const text = buffer.subarray(0, MAX_READ_BYTES).toString('utf8')
+        return { path, bytes: info.size, modified: info.mtime.toISOString(), text, ...(info.size > MAX_READ_BYTES ? { truncated: true } : {}) }
+      }
+    }),
+    defineTool({
+      name: 'folder_search',
+      title: 'Search files',
+      description: 'Find files in a local folder whose name or text contains all the given words (case-insensitive).',
+      input: {
+        query: z.string().min(1).describe('Words to look for.'),
+        path: z.string().default('').describe('Subfolder to search in; empty for the whole folder.')
+      },
+      readOnly: true,
+      async run({ query, path }, api) {
+        const configured = rootOf(api)
+        const only = await singleFile(configured)
+        // A one-file account searches just that file.
+        const root = only ? dirname(only) : configured
+        const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+        const found: string[] = []
+        if (only) found.push(onlyTheFile(only, path || basename(only)))
+        else await walk(root, await inside(root, path, true), true, found, MAX_SEARCH_FILES)
+        const matches: { path: string; lines?: string[] }[] = []
+        for (const full of found) {
+          if (matches.length >= MAX_MATCHES) break
+          const name = rel(root, full)
+          // Symlinks may point outside the folder, so their contents are not searched.
+          const info = await lstat(full).catch(() => null)
+          if (!info?.isFile()) {
+            if (words.every((w) => name.toLowerCase().includes(w))) matches.push({ path: name })
+            continue
+          }
+          let text = ''
+          if (info.size <= MAX_READ_BYTES) {
+            const buffer = await readFile(full).catch(() => null)
+            if (buffer && isProbablyText(buffer)) text = buffer.toString('utf8')
+          }
+          const haystack = `${name}\n${text}`.toLowerCase()
+          if (!words.every((w) => haystack.includes(w))) continue
+          const lines = text
+            .split('\n')
+            .filter((l) => words.some((w) => l.toLowerCase().includes(w)))
+            .slice(0, 5)
+            .map((l) => l.trim().slice(0, 200))
+          matches.push({ path: name, ...(lines.length ? { lines } : {}) })
+        }
+        return { matches, ...(matches.length >= MAX_MATCHES ? { truncated: true } : {}) }
+      }
+    }),
+    defineTool({
+      name: 'folder_write',
+      title: 'Write a file',
+      description:
+        'Create a text file in a local folder, or append to / overwrite an existing one. Missing subfolders are created. Never overwrites unless mode is "overwrite".',
+      input: {
+        path: z.string().describe('File path relative to the folder, e.g. "Notes/2026-12-09 Call.md".'),
+        content: z.string(),
+        mode: z.enum(['create', 'append', 'overwrite']).default('create').describe('"create" fails if the file exists.')
+      },
+      readOnly: false,
+      async run({ path, content, mode }, api) {
+        const configured = rootOf(api)
+        const only = await singleFile(configured)
+        const root = only ? dirname(only) : configured
+        const file = only ? onlyTheFile(only, path) : await inside(root, path, false)
+        if (file === root) throw new Error('Give a file name.')
+        if (only && mode === 'create') throw new Error(`${basename(only)} exists. Use mode "append" or "overwrite".`)
+        if (!only) {
+          await mkdir(dirname(file), { recursive: true })
+          await inside(root, path, false)
+        }
+        if (mode === 'append') await appendFile(file, content)
+        else await writeFile(file, content, { flag: mode === 'create' ? 'wx' : 'w' }).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${path} already exists. Use mode "append" or "overwrite".`)
+          throw error
+        })
+        return { saved: rel(root, file), mode }
+      }
+    })
+  ]
+}

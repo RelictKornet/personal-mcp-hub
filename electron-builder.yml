@@ -1,0 +1,13 @@
+appId: local.personal-mcp-hub
+productName: Personal MCP Hub
+directories:
+  buildResources: build
+files:
+  - out/**
+  - package.json
+mac:
+  target:
+    - target: dmg
+    - target: zip
+  category: public.app-category.developer-tools
+  identity: null

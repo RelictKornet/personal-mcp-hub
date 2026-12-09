@@ -1,0 +1,238 @@
+import { join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import type { Server } from 'node:http'
+import { mkdir } from 'node:fs/promises'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeTheme, shell } from 'electron'
+import * as accounts from './accounts'
+import { findClaudeCli, readRegistration, registerWithClaude, setupCommand } from './claude'
+import * as db from './db'
+import { getSecret, setSecret } from './keychain'
+import { setCallbackBase } from './connectors/oauth'
+import { disconnectAll } from './connectors/upstream'
+import * as mailAgent from './mail/agent'
+import { filesFolder, setFilesFolder } from './mail/files'
+import { mcpEvents, startMcpServer } from './mcp/server'
+import { getProvider, listProviders } from './oauth'
+import { hubEvents } from './status'
+import type { AddTarget, HubState, MailAgentChanges, Placement, ServerStatus } from '@shared/types'
+
+const DEFAULT_PORT = 47821
+
+let window: BrowserWindow | null = null
+let httpServer: Server | null = null
+let serverStatus: ServerStatus = { running: false, url: '' }
+let bearerToken = ''
+let lastClient: { name: string; at: number } | null = null
+
+async function buildState(): Promise<HubState> {
+  const registration = await readRegistration(serverStatus.url, bearerToken)
+  return {
+    server: serverStatus,
+    integrations: accounts
+      .listIntegrations()
+      .map(accounts.integrationInfo)
+      .filter((i) => i.accounts.length > 0),
+    entities: db.listEntities(),
+    categories: db.listCategories(),
+    providers: listProviders().map((p) => ({
+      id: p.id,
+      name: p.name,
+      configured: p.isConfigured(),
+      setupUrl: p.setupUrl
+    })),
+    claude: {
+      cliPath: await findClaudeCli(),
+      registered: registration.registered,
+      registrationOutdated: registration.outdated,
+      lastClient,
+      setupCommand: setupCommand(serverStatus.url, bearerToken)
+    },
+    mailAgent: await mailAgent.mailAgentStatus()
+  }
+}
+
+async function broadcast(): Promise<void> {
+  if (window && !window.isDestroyed()) window.webContents.send('state-changed', await buildState())
+}
+
+let broadcastTimer: NodeJS.Timeout | null = null
+function broadcastSoon(): void {
+  if (broadcastTimer) return
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null
+    void broadcast()
+  }, 200)
+}
+
+function ensureBearerToken(): string {
+  let token = getSecret('mcp-bearer-token')
+  if (!token) {
+    token = randomBytes(32).toString('hex')
+    setSecret('mcp-bearer-token', token)
+  }
+  return token
+}
+
+async function startServer(): Promise<void> {
+  const port = Number(db.getSetting('port') ?? DEFAULT_PORT)
+  const url = `http://127.0.0.1:${port}/mcp`
+  try {
+    httpServer = await startMcpServer(port, bearerToken)
+    serverStatus = { running: true, url }
+    setCallbackBase(`http://127.0.0.1:${port}`)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    serverStatus = {
+      running: false,
+      url,
+      error: code === 'EADDRINUSE' ? `Port ${port} is already in use.` : (error as Error).message
+    }
+  }
+}
+
+function registerIpc(): void {
+  ipcMain.handle('get-state', () => buildState())
+  ipcMain.handle('search-catalog', (_e, query: string) => accounts.searchCatalog(query))
+  ipcMain.handle('add-account', (_e, target: AddTarget, alias: string, values: Record<string, string>, placement?: Placement) =>
+    accounts.addAccount(target, alias, values, placement)
+  )
+  const changed = <T,>(action: () => T): T => {
+    const result = action()
+    hubEvents.emit('changed')
+    return result
+  }
+  ipcMain.handle('create-entity', (_e, name: string) => changed(() => db.createEntity(String(name ?? ''))))
+  ipcMain.handle('rename-entity', (_e, id: string, name: string) => changed(() => db.renameEntity(id, String(name ?? ''))))
+  ipcMain.handle('delete-entity', (_e, id: string) => changed(() => db.deleteEntity(id)))
+  ipcMain.handle('create-category', (_e, name: string) => changed(() => db.createCategory(String(name ?? ''))))
+  ipcMain.handle('rename-category', (_e, id: string, name: string) => changed(() => db.renameCategory(id, String(name ?? ''))))
+  ipcMain.handle('delete-category', (_e, id: string) => changed(() => db.deleteCategory(id)))
+  ipcMain.handle('move-account', (_e, id: string, placement: Placement) => accounts.moveAccount(id, placement))
+  ipcMain.handle('update-account-settings', (_e, id: string, changes: Parameters<typeof accounts.updateAccountSettings>[1]) =>
+    accounts.updateAccountSettings(id, changes)
+  )
+  ipcMain.handle('resolve-setting-item', (_e, id: string, key: string, linkOrId: string) => accounts.resolveSettingItem(id, key, String(linkOrId ?? '')))
+  ipcMain.handle('setting-options', (_e, id: string, key: string, parentId?: string) => accounts.settingOptions(id, key, parentId))
+  ipcMain.handle('cancel-authorization', () => accounts.cancelAuthorization())
+  ipcMain.handle('reconnect-account', (_e, id: string) => accounts.reconnectAccount(id))
+  ipcMain.handle('rename-account', (_e, id: string, alias: string) => accounts.renameAccount(id, alias))
+  ipcMain.handle('remove-account', (_e, id: string) => accounts.removeAccount(id))
+  ipcMain.handle('set-provider-credentials', async (_e, providerId: string, clientId: string, secret: string) => {
+    if (!clientId.trim() || !secret.trim()) throw new Error('Client ID and client secret are required.')
+    getProvider(providerId).setCredentials(clientId, secret)
+    await broadcast()
+  })
+  ipcMain.handle('register-with-claude', async () => {
+    if (!serverStatus.running) throw new Error('The MCP server is not running.')
+    await registerWithClaude(serverStatus.url, bearerToken)
+    await broadcast()
+  })
+  ipcMain.handle('copy-text', (_e, text: string) => clipboard.writeText(text))
+  ipcMain.handle('open-external', (_e, url: string) => {
+    if (!/^https:\/\//.test(url)) throw new Error('Only https links can be opened.')
+    return shell.openExternal(url)
+  })
+  ipcMain.handle('update-mail-agent', (_e, changes: MailAgentChanges) => mailAgent.updateMailAgent(changes))
+  ipcMain.handle('choose-files-folder', async () => {
+    const options = {
+      title: 'Folder for saved attachments and email PDFs',
+      defaultPath: filesFolder(),
+      properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[]
+    }
+    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options)
+    if (picked.canceled || !picked.filePaths[0]) return
+    setFilesFolder(picked.filePaths[0])
+    await broadcast()
+  })
+  ipcMain.handle('choose-folder', async (_e, allowFiles?: boolean) => {
+    const options = {
+      title: allowFiles ? 'Folder or file Claude may use' : 'Folder Claude may use',
+      properties: ['openDirectory', 'createDirectory', ...(allowFiles ? ['openFile'] : [])] as ('openDirectory' | 'createDirectory' | 'openFile')[]
+    }
+    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options)
+    return picked.canceled ? null : (picked.filePaths[0] ?? null)
+  })
+  ipcMain.handle('show-files-folder', async () => {
+    await mkdir(filesFolder(), { recursive: true })
+    await shell.openPath(filesFolder())
+  })
+  ipcMain.handle('install-mail-script', () => mailAgent.installMailScript())
+  ipcMain.handle('process-selected-email', () => mailAgent.processSelectedEmail())
+  ipcMain.handle('get-mail-run', (_e, id: number) => mailAgent.mailRunDetail(Number(id)))
+  ipcMain.handle('send-mail-chat', (_e, id: number, text: string) => mailAgent.sendMailChat(Number(id), String(text ?? '')))
+  ipcMain.handle('search-mail-runs', (_e, query: string, page: number, pageSize: number) => {
+    const size = Math.min(Math.max(1, Math.floor(pageSize) || 10), 100)
+    return db.searchMailRuns(String(query ?? ''), Math.max(0, Math.floor(page) - 1) * size, size)
+  })
+}
+
+function createWindow(): void {
+  window = new BrowserWindow({
+    width: 720,
+    height: 800,
+    minWidth: 520,
+    minHeight: 560,
+    title: 'Personal MCP Hub',
+    titleBarStyle: 'hiddenInset',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1c1c1e' : '#f6f6f4',
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false
+    }
+  })
+  window.once('ready-to-show', () => window?.show())
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event) => event.preventDefault())
+  window.on('closed', () => (window = null))
+
+  if (process.env.ELECTRON_RENDERER_URL) void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else void window.loadFile(join(__dirname, '../renderer/index.html'))
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!window) createWindow()
+    window?.show()
+    window?.focus()
+  })
+
+  app.whenReady().then(async () => {
+    db.openDatabase(app.getPath('userData'))
+    bearerToken = ensureBearerToken()
+    const savedClient = db.getSetting('last_client')
+    lastClient = savedClient ? JSON.parse(savedClient) : null
+
+    hubEvents.on('changed', broadcastSoon)
+    mcpEvents.on('request', ({ clientName }: { clientName?: string }) => {
+      lastClient = { name: clientName ?? lastClient?.name ?? 'MCP client', at: Date.now() }
+      db.setSetting('last_client', JSON.stringify(lastClient))
+      broadcastSoon()
+    })
+
+    registerIpc()
+    await startServer()
+    await mailAgent.startMailAgent(app.getPath('userData'), { url: serverStatus.url, token: bearerToken })
+    accounts.warmUpConnectors()
+    createWindow()
+
+    app.on('activate', () => {
+      if (!window) createWindow()
+    })
+  })
+
+  // Keep running when the window is closed so the MCP server stays available.
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit()
+  })
+
+  app.on('before-quit', () => {
+    disconnectAll()
+    mailAgent.stopMailAgent()
+    httpServer?.close()
+  })
+}

@@ -1,0 +1,391 @@
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { SettingOption } from '@shared/types'
+import { defineTool, type ApiClient, type ServiceDefinition } from './types'
+
+const API = 'https://www.googleapis.com/drive/v3/files'
+const UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files'
+const FIELDS = 'id,name,mimeType,modifiedTime,size,webViewLink,parents,owners(emailAddress),driveId'
+// My Drive and shared drives alike.
+const ALL_DRIVES = 'supportsAllDrives=true'
+const FOLDER = 'application/vnd.google-apps.folder'
+const MAX_CHARS_DEFAULT = 50_000
+const MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
+
+interface DriveFile {
+  id: string
+  name: string
+  mimeType: string
+  modifiedTime?: string
+  size?: string
+  webViewLink?: string
+  parents?: string[]
+  owners?: { emailAddress: string }[]
+  driveId?: string
+}
+
+/** Google's own formats and what they are exported to as text. */
+const EXPORTS: Record<string, { mime: string; as: string }> = {
+  'application/vnd.google-apps.document': { mime: 'text/plain', as: 'text' },
+  'application/vnd.google-apps.spreadsheet': { mime: 'text/csv', as: 'csv (first tab)' },
+  'application/vnd.google-apps.presentation': { mime: 'text/plain', as: 'text' },
+  'application/vnd.google-apps.drawing': { mime: 'image/svg+xml', as: 'svg' }
+}
+
+const KINDS: Record<string, string> = {
+  [FOLDER]: 'folder',
+  'application/vnd.google-apps.document': 'Google Doc',
+  'application/vnd.google-apps.spreadsheet': 'Google Sheet',
+  'application/vnd.google-apps.presentation': 'Google Slides',
+  'application/pdf': 'PDF'
+}
+
+const isText = (mime: string): boolean =>
+  mime.startsWith('text/') || /json|xml|csv|javascript|yaml|markdown|x-sh|sql/.test(mime)
+
+const summarize = (f: DriveFile) => ({
+  id: f.id,
+  name: f.name,
+  type: KINDS[f.mimeType] ?? f.mimeType,
+  modified: f.modifiedTime,
+  ...(f.size ? { bytes: Number(f.size) } : {}),
+  link: f.webViewLink,
+  parentId: f.parents?.[0],
+  ...(f.owners?.[0] ? { owner: f.owners[0].emailAddress } : {}),
+  ...(f.driveId ? { sharedDriveId: f.driveId } : {})
+})
+
+/** Quotes a value for a Drive query. */
+export const q = (value: string): string => `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+
+async function listFiles(api: ApiClient, query: string, limit: number, orderBy = 'folder,name') {
+  const params = new URLSearchParams({
+    q: `${query} and trashed = false`,
+    fields: `files(${FIELDS}),nextPageToken`,
+    pageSize: String(limit),
+    includeItemsFromAllDrives: 'true',
+    supportsAllDrives: 'true',
+    corpora: 'allDrives'
+  })
+  if (orderBy) params.set('orderBy', orderBy)
+  const res = await api.json<{ files: DriveFile[]; nextPageToken?: string }>(`${API}?${params}`)
+  return { files: res.files.map(summarize), ...(res.nextPageToken ? { more: true } : {}) }
+}
+
+const getFile = (api: ApiClient, fileId: string): Promise<DriveFile> =>
+  api.json<DriveFile>(`${API}/${encodeURIComponent(fileId)}?fields=${FIELDS}&${ALL_DRIVES}`)
+
+/** The folder or file the account is limited to, if one is set in the hub. */
+const rootOf = (api: ApiClient): string | undefined => api.settings?.folderId || undefined
+const rootIsFile = (api: ApiClient): boolean => api.settings?.folderIdKind === 'file'
+
+function noNewFiles(api: ApiClient): void {
+  if (rootOf(api) && rootIsFile(api)) {
+    throw new Error(`This Drive account is limited to the file "${api.settings?.folderIdName}"; it cannot create files or folders.`)
+  }
+}
+
+/** Whether a file is the folder or somewhere below it, following parents up. */
+export async function isInside(api: ApiClient, id: string, root: string, cache = new Map<string, string[]>()): Promise<boolean> {
+  let level = [id]
+  for (let depth = 0; depth < 30 && level.length; depth++) {
+    if (level.includes(root)) return true
+    const next: string[] = []
+    for (const current of level) {
+      let parents = cache.get(current)
+      if (!parents) {
+        const file = await api.json<{ parents?: string[] }>(`${API}/${encodeURIComponent(current)}?fields=parents&${ALL_DRIVES}`).catch(() => ({ parents: [] }))
+        parents = file.parents ?? []
+        cache.set(current, parents)
+      }
+      next.push(...parents)
+    }
+    level = next
+  }
+  return false
+}
+
+async function requireInside(api: ApiClient, id: string): Promise<void> {
+  const root = rootOf(api)
+  if (root && (id === SHARED_WITH_ME || id === MY_DRIVE || !(await isInside(api, id, root)))) {
+    throw new Error(`This Drive account is limited to the ${rootIsFile(api) ? 'file' : 'folder'} "${api.settings?.folderIdName ?? root}"; that is outside it.`)
+  }
+}
+
+// Virtual places, not real folder ids.
+const MY_DRIVE = 'root'
+const SHARED_WITH_ME = 'shared_with_me'
+
+const sharedDrives = (api: ApiClient): Promise<{ id: string; name: string }[]> =>
+  api
+    .json<{ drives?: { id: string; name: string }[] }>('https://www.googleapis.com/drive/v3/drives?pageSize=100')
+    .then((r) => r.drives ?? [])
+    .catch(() => [])
+
+/**
+ * What a picker shows inside a place: folders to open and, when files are accepted, files of the
+ * given types. "root" is My Drive, "shared_with_me" what others shared; no parent lists the places.
+ */
+export async function driveBrowse(
+  api: ApiClient,
+  parentId: string | undefined,
+  accept: 'folder' | 'file' | 'both',
+  fileTypes?: string[]
+): Promise<SettingOption[]> {
+  if (!parentId) {
+    const shared = await sharedDrives(api)
+    return [
+      { id: MY_DRIVE, label: 'My Drive', hasChildren: true, selectable: false, kind: 'folder' },
+      { id: SHARED_WITH_ME, label: 'Shared with me', hasChildren: true, selectable: false, kind: 'folder' },
+      ...shared.map((d) => ({ id: d.id, label: `${d.name} (shared drive)`, hasChildren: true, kind: 'folder' as const }))
+    ]
+  }
+  const where = parentId === SHARED_WITH_ME ? 'sharedWithMe = true' : `${q(parentId)} in parents`
+  const types = accept === 'folder' ? [FOLDER] : fileTypes ? [FOLDER, ...fileTypes] : null
+  const typeFilter = types ? ` and (${types.map((t) => `mimeType = ${q(t)}`).join(' or ')})` : ''
+  const params = new URLSearchParams({
+    q: `${where}${typeFilter} and trashed = false`,
+    fields: 'files(id,name,mimeType)',
+    pageSize: '300',
+    orderBy: 'folder,name',
+    includeItemsFromAllDrives: 'true',
+    supportsAllDrives: 'true',
+    corpora: 'allDrives'
+  })
+  const res = await api.json<{ files: { id: string; name: string; mimeType: string }[] }>(`${API}?${params}`)
+  return res.files.map((f) =>
+    f.mimeType === FOLDER
+      ? { id: f.id, label: f.name, hasChildren: true, kind: 'folder' as const, selectable: accept !== 'file' }
+      : { id: f.id, label: f.name, kind: 'file' as const }
+  )
+}
+
+/** Looks up one file or folder by id, e.g. from a pasted link. */
+export async function driveResolve(api: ApiClient, id: string): Promise<SettingOption> {
+  const file = await api.json<{ id: string; name: string; mimeType: string }>(
+    `${API}/${encodeURIComponent(id)}?fields=id,name,mimeType&${ALL_DRIVES}`
+  )
+  return { id: file.id, label: file.name, kind: file.mimeType === FOLDER ? 'folder' : 'file' }
+}
+
+const fileId = z.string().describe('File id from drive_search or drive_list_folder (also the part after /d/ in a Drive link).')
+
+export const driveService: ServiceDefinition = {
+  id: 'google-drive',
+  name: 'Google Drive',
+  publisher: 'Google',
+  description: 'Search, read and organise files in Google Drive and shared drives, and create new files and folders.',
+  auth: { type: 'oauth', provider: 'google', scopes: ['https://www.googleapis.com/auth/drive'] },
+  settings: [
+    {
+      def: {
+        key: 'folderId',
+        label: 'Folder or file',
+        description: 'Limit Claude to one folder (and everything in it) or one file. Without one, Claude can use the whole Drive.',
+        kind: 'drive-item',
+        accept: 'both',
+        emptyLabel: 'Whole Drive'
+      },
+      options: (api, parentId) => driveBrowse(api, parentId, 'both'),
+      resolve: driveResolve
+    }
+  ],
+  tools: [
+    defineTool({
+      name: 'drive_search',
+      title: 'Search files',
+      description:
+        'Find files by name or by text inside them (Google Docs, PDFs and more), newest first. Covers My Drive and shared drives.',
+      input: {
+        query: z.string().min(1).describe('Words to look for.'),
+        in: z.enum(['name', 'name_and_content']).default('name_and_content'),
+        type: z.enum(['any', 'folder', 'document', 'spreadsheet', 'presentation', 'pdf']).default('any'),
+        folderId: z.string().optional().describe('Only direct children of this folder.'),
+        limit: z.number().int().min(1).max(100).default(25)
+      },
+      readOnly: true,
+      async run(args, api) {
+        const words = args.query.trim().split(/\s+/)
+        const parts = words.map((w) => (args.in === 'name' ? `name contains ${q(w)}` : `(name contains ${q(w)} or fullText contains ${q(w)})`))
+        const mime: Record<string, string> = {
+          folder: FOLDER,
+          document: 'application/vnd.google-apps.document',
+          spreadsheet: 'application/vnd.google-apps.spreadsheet',
+          presentation: 'application/vnd.google-apps.presentation',
+          pdf: 'application/pdf'
+        }
+        if (args.type !== 'any') parts.push(`mimeType = ${q(mime[args.type])}`)
+        if (args.folderId) {
+          await requireInside(api, args.folderId)
+          parts.push(`${q(args.folderId)} in parents`)
+        }
+        // Drive cannot sort full-text searches; newest first otherwise.
+        const orderBy = args.in === 'name' ? 'modifiedTime desc' : ''
+        const root = rootOf(api)
+        if (!root || args.folderId) return listFiles(api, parts.join(' and '), args.limit, orderBy)
+        // Limited to a folder: search more widely, keep what lies inside it.
+        const found = await listFiles(api, parts.join(' and '), 100, orderBy)
+        const cache = new Map<string, string[]>()
+        const inside = []
+        for (const file of found.files) {
+          if (inside.length >= args.limit) break
+          if (await isInside(api, file.id, root, cache)) inside.push(file)
+        }
+        return { files: inside, limitedTo: api.settings?.folderIdName ?? root }
+      }
+    }),
+    defineTool({
+      name: 'drive_list_folder',
+      title: 'List folder',
+      description:
+        'List what is in a folder: folders first, then files by name. Omit folderId for the account\'s folder if one is set in the hub, otherwise an overview of My Drive, files shared with the user and shared drives. Use "root" for My Drive and "shared_with_me" for everything others shared.',
+      input: {
+        folderId: z.string().optional(),
+        limit: z.number().int().min(1).max(200).default(100)
+      },
+      readOnly: true,
+      async run(args, api) {
+        const root = rootOf(api)
+        if (args.folderId) await requireInside(api, args.folderId)
+        if (root && rootIsFile(api) && (!args.folderId || args.folderId === root)) {
+          return { files: [summarize(await getFile(api, root))], limitedTo: `file "${api.settings?.folderIdName}"` }
+        }
+        const folder = args.folderId || root
+        if (folder === SHARED_WITH_ME) return listFiles(api, 'sharedWithMe = true', args.limit)
+        if (folder) return listFiles(api, `${q(folder)} in parents`, args.limit)
+        // No folder: show where things are, as many people keep little in My Drive itself.
+        const [myDrive, sharedWithMe, drives] = await Promise.all([
+          listFiles(api, `'root' in parents`, args.limit),
+          listFiles(api, 'sharedWithMe = true', args.limit, 'modifiedTime desc'),
+          sharedDrives(api)
+        ])
+        return {
+          myDrive: myDrive.files,
+          sharedWithMe: sharedWithMe.files,
+          sharedDrives: drives,
+          ...(myDrive.more || sharedWithMe.more ? { more: 'List a place on its own for more: folderId "root" or "shared_with_me".' } : {})
+        }
+      }
+    }),
+    defineTool({
+      name: 'drive_read_file',
+      title: 'Read file',
+      description:
+        'Read a file as text: Google Docs and Slides as text, Google Sheets as CSV of the first tab (use the Sheets tools for more), and plain text, CSV, JSON or Markdown files. Other files (PDF, images, Office) return their details and link only.',
+      input: {
+        fileId,
+        maxChars: z.number().int().min(1000).max(500_000).default(MAX_CHARS_DEFAULT)
+      },
+      readOnly: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        const file = await getFile(api, args.fileId)
+        const info = summarize(file)
+        const id = encodeURIComponent(file.id)
+        let text: string
+        let format: string
+        if (EXPORTS[file.mimeType]) {
+          const exp = EXPORTS[file.mimeType]
+          text = await api.text(`${API}/${id}/export?mimeType=${encodeURIComponent(exp.mime)}`)
+          format = exp.as
+        } else if (isText(file.mimeType)) {
+          if (Number(file.size ?? 0) > MAX_DOWNLOAD_BYTES) return { ...info, note: 'Too large to read here; open the link.' }
+          text = await api.text(`${API}/${id}?alt=media&${ALL_DRIVES}`)
+          format = 'text'
+        } else {
+          return { ...info, note: 'This file type cannot be read as text here; open the link.' }
+        }
+        return {
+          ...info,
+          format,
+          text: text.slice(0, args.maxChars),
+          ...(text.length > args.maxChars ? { truncated: true, totalChars: text.length } : {})
+        }
+      }
+    }),
+    defineTool({
+      name: 'drive_create_file',
+      title: 'Create file',
+      description:
+        'Create a new file from text. As "google_doc" the text becomes a Google Doc; as "text", "markdown" or "csv" a plain file. Never overwrites: Drive allows several files with the same name.',
+      input: {
+        name: z.string().min(1),
+        content: z.string(),
+        as: z.enum(['google_doc', 'text', 'markdown', 'csv']).default('google_doc'),
+        folderId: z.string().optional().describe('Folder to create it in; the account\'s folder (or My Drive top level) if omitted.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        noNewFiles(api)
+        const parent = args.folderId || rootOf(api)
+        if (args.folderId) await requireInside(api, args.folderId)
+        const source = { google_doc: 'text/plain', text: 'text/plain', markdown: 'text/markdown', csv: 'text/csv' }[args.as]
+        const metadata = {
+          name: args.name,
+          ...(args.as === 'google_doc' ? { mimeType: 'application/vnd.google-apps.document' } : {}),
+          ...(parent ? { parents: [parent] } : {})
+        }
+        const boundary = `hub-${randomUUID()}`
+        const body =
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n` +
+          `--${boundary}\r\nContent-Type: ${source}; charset=UTF-8\r\n\r\n${args.content}\r\n--${boundary}--`
+        const file = await api.json<DriveFile>(`${UPLOAD}?uploadType=multipart&fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'POST',
+          headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+          body
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_create_folder',
+      title: 'Create folder',
+      description: 'Create a folder, optionally inside another one.',
+      input: {
+        name: z.string().min(1),
+        parentId: z.string().optional().describe('Parent folder; the account\'s folder (or My Drive top level) if omitted.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        noNewFiles(api)
+        const parent = args.parentId || rootOf(api)
+        if (args.parentId) await requireInside(api, args.parentId)
+        const file = await api.json<DriveFile>(`${API}?fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: args.name, mimeType: FOLDER, ...(parent ? { parents: [parent] } : {}) })
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_move_rename',
+      title: 'Move or rename',
+      description: 'Rename a file or folder, move it to another folder, or both.',
+      input: {
+        fileId,
+        newName: z.string().min(1).optional(),
+        toFolderId: z.string().optional().describe('Folder to move it into.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        if (!args.newName && !args.toFolderId) throw new Error('Give newName, toFolderId or both.')
+        await requireInside(api, args.fileId)
+        if (args.toFolderId) await requireInside(api, args.toFolderId)
+        if (rootOf(api) === args.fileId) throw new Error('The account\'s own folder or file cannot be moved or renamed from here.')
+        const params = new URLSearchParams({ fields: FIELDS, supportsAllDrives: 'true' })
+        if (args.toFolderId) {
+          const current = await getFile(api, args.fileId)
+          params.set('addParents', args.toFolderId)
+          if (current.parents?.length) params.set('removeParents', current.parents.join(','))
+        }
+        const file = await api.json<DriveFile>(`${API}/${encodeURIComponent(args.fileId)}?${params}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(args.newName ? { name: args.newName } : {})
+        })
+        return summarize(file)
+      }
+    })
+  ]
+}
