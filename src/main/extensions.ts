@@ -19,7 +19,7 @@ export interface MailDestination {
 export interface HubExtension {
   /** Extra tools for the Google Sheets integration, e.g. for one team sheet. */
   sheetsTools?: ServiceTool[]
-  /** Extra or replaced email agent permissions (same id replaces). */
+  /** Extra email agent permissions; one with a built-in id adds its tools to that one. */
   mailDestinations?: MailDestination[]
 }
 

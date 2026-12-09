@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { extensions } from '../extensions'
-import { driveBrowse, driveResolve, isInside } from './drive'
+import { driveBrowse, driveResolve, isInside, q } from './drive'
 import { defineTool, type ApiClient, type ServiceDefinition } from './types'
 
 const API = 'https://sheets.googleapis.com/v4/spreadsheets'
@@ -9,13 +9,17 @@ const SHEET_MIME = 'application/vnd.google-apps.spreadsheet'
 const spreadsheetId = z
   .string()
   .optional()
-  .describe('Spreadsheet id, the part after /d/ in the sheet URL. Omit to use the spreadsheet chosen for the account in the hub.')
+  .describe('Spreadsheet id (the part after /d/ in the sheet URL) or the whole link. Omit to use the spreadsheet chosen for the account in the hub.')
+
+/** The id from a pasted Sheets link, or the id itself. */
+const idOf = (value: string): string => value.match(/\/d\/([\w-]{20,})/)?.[1] ?? value.trim()
 
 /**
  * The spreadsheet to use. When the account is limited to one spreadsheet that is the only one;
  * when it is limited to a folder, the spreadsheet must be inside it.
  */
-async function sheetFor(given: string | undefined, api: ApiClient): Promise<string> {
+async function sheetFor(link: string | undefined, api: ApiClient): Promise<string> {
+  const given = link ? idOf(link) : undefined
   const chosen = api.settings?.spreadsheet
   const kind = api.settings?.spreadsheetKind
   const name = api.settings?.spreadsheetName
@@ -71,6 +75,57 @@ export const sheetsService: ServiceDefinition = {
   ],
   tools: [
     defineTool({
+      name: 'sheets_find_spreadsheets',
+      title: 'Find spreadsheets',
+      description:
+        'Find Google Sheets by name, newest first: your own, those shared with you and those in shared drives. Without a query, lists the most recently changed ones.',
+      input: {
+        query: z.string().optional().describe('Words in the spreadsheet name.'),
+        limit: z.number().int().min(1).max(100).default(25)
+      },
+      readOnly: true,
+      async run(args, api) {
+        const chosen = api.settings?.spreadsheet
+        if (chosen && api.settings?.spreadsheetKind === 'file') {
+          return { spreadsheets: [{ id: chosen, name: api.settings?.spreadsheetName }], limitedTo: 'this spreadsheet' }
+        }
+        const words = (args.query ?? '').trim().split(/\s+/).filter(Boolean)
+        const params = new URLSearchParams({
+          q: [`mimeType = ${q(SHEET_MIME)}`, 'trashed = false', ...words.map((w) => `name contains ${q(w)}`)].join(' and '),
+          fields: 'files(id,name,modifiedTime,webViewLink,owners(emailAddress),ownedByMe)',
+          pageSize: String(chosen ? 100 : args.limit),
+          orderBy: 'modifiedTime desc',
+          includeItemsFromAllDrives: 'true',
+          supportsAllDrives: 'true',
+          corpora: 'allDrives'
+        })
+        let files: { id: string; name: string; modifiedTime: string; webViewLink: string; owners?: { emailAddress: string }[]; ownedByMe?: boolean }[]
+        try {
+          files = (await api.json<{ files: typeof files }>(`https://www.googleapis.com/drive/v3/files?${params}`)).files
+        } catch (error) {
+          if (/\b403\b|insufficient|scope/i.test((error as Error).message)) {
+            throw new Error('This Sheets account may not list spreadsheets yet: click Reconnect on it in the hub once. A spreadsheet link or id works without that.')
+          }
+          throw error
+        }
+        if (chosen) {
+          const inside = []
+          for (const f of files) if (inside.length < args.limit && (await isInside(api, f.id, chosen))) inside.push(f)
+          files = inside
+        }
+        return {
+          spreadsheets: files.map((f) => ({
+            id: f.id,
+            name: f.name,
+            modified: f.modifiedTime,
+            link: f.webViewLink,
+            ...(f.ownedByMe === false && f.owners?.[0] ? { sharedBy: f.owners[0].emailAddress } : {})
+          })),
+          ...(chosen ? { limitedTo: `folder "${api.settings?.spreadsheetName}"` } : {})
+        }
+      }
+    }),
+    defineTool({
       name: 'sheets_create_spreadsheet',
       title: 'Create spreadsheet',
       description: 'Create a new Google Sheet. Optionally name its tabs; the first tab gets sheetId 0.',
@@ -113,7 +168,8 @@ export const sheetsService: ServiceDefinition = {
     defineTool({
       name: 'sheets_get_values',
       title: 'Get values',
-      description: 'Read a range. render "FORMATTED_VALUE" shows what the UI shows; "FORMULA" shows formulas.',
+      description:
+        'Read a range. render "FORMATTED_VALUE" shows what the UI shows; "FORMULA" shows formulas. For large tables read in blocks of rows, e.g. "\'Data\'!A1:Z500", then A501:Z1000.',
       input: {
         spreadsheetId,
         range: z.string().describe("A1 range with tab name, e.g. \"'Plan'!A1:F40\"."),
@@ -136,6 +192,47 @@ export const sheetsService: ServiceDefinition = {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ range: args.range, majorDimension: 'ROWS', values: args.values })
         })
+      }
+    }),
+    defineTool({
+      name: 'sheets_append_values',
+      title: 'Append rows',
+      description: 'Add rows below the last filled row of a table, e.g. range "\'Tasks\'!A:F". Existing rows are never overwritten.',
+      input: { spreadsheetId, range: z.string().describe("The tab or table to append to, e.g. \"'Tasks'!A:F\"."), values: cells },
+      readOnly: false,
+      async run(args, api) {
+        return api.json(
+          `${valuesUrl(await sheetFor(args.spreadsheetId, api), args.range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ majorDimension: 'ROWS', values: args.values })
+          }
+        )
+      }
+    }),
+    defineTool({
+      name: 'sheets_add_tab',
+      title: 'Add tab',
+      description: 'Add a new tab (sheet) to an existing spreadsheet and return its sheetId.',
+      input: {
+        spreadsheetId,
+        title: z.string().describe('Name of the new tab.'),
+        rows: z.number().int().min(1).max(100_000).optional().describe('Number of rows, default 1000.'),
+        columns: z.number().int().min(1).max(1000).optional().describe('Number of columns, default 26.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        const grid = args.rows || args.columns ? { gridProperties: { rowCount: args.rows ?? 1000, columnCount: args.columns ?? 26 } } : {}
+        const res = await api.json<{ replies: { addSheet: { properties: { sheetId: number; title: string; index: number } } }[] }>(
+          `${API}/${encodeURIComponent(await sheetFor(args.spreadsheetId, api))}:batchUpdate`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requests: [{ addSheet: { properties: { title: args.title, ...grid } } }] })
+          }
+        )
+        return res.replies[0].addSheet.properties
       }
     }),
     defineTool({

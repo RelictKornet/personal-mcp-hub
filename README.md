@@ -45,6 +45,9 @@ Google requires every app to have its own OAuth client, so you create one for yo
 The `sheets_*` tools create spreadsheets and read, write and format sheets (`sheets_batch_update` takes raw
 `spreadsheets.batchUpdate` requests). The `drive_*` tools search, read, create, move and rename files. In an account's
 **Settings** you can limit it to one spreadsheet, file or folder, chosen in a Drive browser or by pasting a link.
+Without a limit, Sheets can use every spreadsheet the Google account can open, including those shared with it.
+A Drive account limited to a folder may still use everything shared with it (shared folders, shared drives) unless
+*Shared with me* is set to *No shared files*. Shortcuts to shared folders count as part of the folder they are in.
 
 > While the consent screen is in **Testing** status, Google expires refresh tokens after 7 days, so
 > accounts must be reconnected weekly. To avoid that, click **Publish app** on the consent screen.
@@ -104,7 +107,7 @@ in the Keychain) and rejects browser requests. New Claude Code sessions see thes
 | `list_accounts` | All connected accounts with app, entity, categories, identity and limits |
 | `calendar_list_calendars`, `calendar_list_events`, `calendar_create_event` | Google Calendar |
 | `tasks_list_tasklists`, `tasks_list_tasks`, `tasks_create_task`, `tasks_update_task`, `tasks_delete_task` | Google Tasks |
-| `sheets_create_spreadsheet`, `sheets_get_spreadsheet`, `sheets_get_values`, `sheets_update_values`, `sheets_batch_update` | Google Sheets |
+| `sheets_find_spreadsheets`, `sheets_create_spreadsheet`, `sheets_get_spreadsheet`, `sheets_get_values`, `sheets_update_values`, `sheets_append_values`, `sheets_add_tab`, `sheets_batch_update` | Google Sheets |
 | `drive_search`, `drive_list_folder`, `drive_read_file`, `drive_create_file`, `drive_create_folder`, `drive_move_rename` | Google Drive |
 | `folder_list`, `folder_read`, `folder_search`, `folder_write` | Local folders |
 | `mail_list_attachments`, `mail_save_attachments`, `mail_save_as_pdf`, `mail_unsubscribe` | Apple Mail |

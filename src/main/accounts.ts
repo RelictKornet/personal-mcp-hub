@@ -373,9 +373,12 @@ export function accountNotes(account: AccountInfo): string[] {
   const notes: string[] = []
   if (account.settings.readOnly) notes.push('read-only')
   if (integration?.kind === 'native') {
-    for (const { def } of integration.service.settings ?? []) {
+    for (const { def, note } of integration.service.settings ?? []) {
       const value = account.settings.values[def.key]
-      if (value && def.kind !== 'local-path') {
+      if (note) {
+        const text = note(account.settings.values)
+        if (text) notes.push(text)
+      } else if (value && def.kind !== 'local-path') {
         const kind = account.settings.values[`${def.key}Kind`]
         notes.push(`only ${kind === 'file' ? 'the file' : kind === 'folder' ? 'the folder' : def.label.toLowerCase()} "${account.settings.values[`${def.key}Name`] || value}" (id ${value})`)
       }

@@ -18,6 +18,8 @@ export interface ServiceSetting {
   options?(api: ApiClient, parentId?: string): Promise<SettingOption[]>
   /** Looks up a pasted link or id. */
   resolve?(api: ApiClient, id: string): Promise<SettingOption>
+  /** How the chosen value is described to Claude; null for nothing. Default: "only <value>". */
+  note?(values: Record<string, string>): string | null
 }
 
 export interface ServiceTool<S extends z.ZodRawShape = z.ZodRawShape> {

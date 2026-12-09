@@ -42,8 +42,8 @@ const BUILT_IN_DESTINATIONS: MailDestination[] = [
   {
     id: 'google-sheets',
     name: 'Google Sheets',
-    tools: ['sheets_get_spreadsheet', 'sheets_get_values', 'sheets_update_values'],
-    chatTools: ['sheets_batch_update']
+    tools: ['sheets_find_spreadsheets', 'sheets_get_spreadsheet', 'sheets_get_values', 'sheets_append_values', 'sheets_update_values'],
+    chatTools: ['sheets_add_tab', 'sheets_create_spreadsheet', 'sheets_batch_update']
   },
   {
     id: 'google-calendar',
@@ -76,13 +76,20 @@ const BUILT_IN_DESTINATIONS: MailDestination[] = [
   { id: 'unsubscribe', name: 'Unsubscribe from newsletters', tools: ['mail_unsubscribe'], local: true }
 ]
 
-// Personal additions (src/main/private/) add permissions or replace built-in ones with the same id.
+// Personal additions (src/main/private/) add permissions, or add tools to a built-in one with the same id.
 const DESTINATIONS: MailDestination[] = (() => {
   const all = [...BUILT_IN_DESTINATIONS]
   for (const d of extensions.flatMap((e) => e.mailDestinations ?? [])) {
     const i = all.findIndex((b) => b.id === d.id)
-    if (i >= 0) all[i] = d
-    else all.splice(all.length - 2, 0, d)
+    if (i >= 0) {
+      const b = all[i]
+      all[i] = {
+        ...b,
+        name: d.name || b.name,
+        tools: [...new Set([...b.tools, ...d.tools])],
+        chatTools: [...new Set([...(b.chatTools ?? []), ...(d.chatTools ?? [])])]
+      }
+    } else all.splice(all.length - 2, 0, d)
   }
   return all
 })()

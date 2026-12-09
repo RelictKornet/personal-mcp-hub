@@ -160,10 +160,59 @@ export function insideCheck(api: ApiClient, root: string): (id: string) => Promi
 
 export const isInside = (api: ApiClient, id: string, root: string): Promise<boolean> => insideCheck(api, root)(id)
 
+/** Whether files shared with the account stay allowed next to its folder limit (the default). */
+const sharedAllowed = (api: ApiClient): boolean => api.settings?.sharedWithMe !== 'off'
+
+/**
+ * Whether a file belongs to someone else's sharing: it, or a folder above it, is owned by someone
+ * else or lies in a shared drive. Files you made inside a folder someone shared count too.
+ */
+function sharedCheck(api: ApiClient): (id: string) => Promise<boolean> {
+  const cache = new Map<string, { shared: boolean; parents: string[] }>()
+  return async (id) => {
+    let level = [id]
+    for (let depth = 0; depth < 30 && level.length; depth++) {
+      const next: string[] = []
+      for (const current of level) {
+        let node = cache.get(current)
+        if (!node) {
+          const f = await api
+            .json<{ ownedByMe?: boolean; driveId?: string; parents?: string[] }>(
+              `${API}/${encodeURIComponent(current)}?fields=ownedByMe,driveId,parents&${ALL_DRIVES}`
+            )
+            .catch(() => ({ ownedByMe: true, parents: [] as string[] }) as { ownedByMe?: boolean; driveId?: string; parents?: string[] })
+          node = { shared: f.ownedByMe === false || !!f.driveId, parents: f.parents ?? [] }
+          cache.set(current, node)
+        }
+        if (node.shared) return true
+        next.push(...node.parents)
+      }
+      level = next
+    }
+    return false
+  }
+}
+
+/** Whether the account may use a file: inside its limit, or shared with it if that is allowed. */
+function accessCheck(api: ApiClient): (id: string) => Promise<boolean> {
+  const root = rootOf(api)
+  if (!root) return async () => true
+  const inside = insideCheck(api, root)
+  const shared = sharedAllowed(api) ? sharedCheck(api) : null
+  return async (id) => {
+    if (id === MY_DRIVE) return false
+    if (id === SHARED_WITH_ME) return !!shared
+    return (await inside(id)) || (!!shared && (await shared(id)))
+  }
+}
+
 async function requireInside(api: ApiClient, id: string): Promise<void> {
   const root = rootOf(api)
-  if (root && (id === SHARED_WITH_ME || id === MY_DRIVE || !(await isInside(api, id, root)))) {
-    throw new Error(`This Drive account is limited to the ${rootIsFile(api) ? 'file' : 'folder'} "${api.settings?.folderIdName ?? root}"; that is outside it.`)
+  if (root && !(await accessCheck(api)(id))) {
+    throw new Error(
+      `This Drive account is limited to the ${rootIsFile(api) ? 'file' : 'folder'} "${api.settings?.folderIdName ?? root}"` +
+        `${sharedAllowed(api) ? ' and files shared with it' : ''}; that is outside it.`
+    )
   }
 }
 
@@ -249,7 +298,26 @@ export const driveService: ServiceDefinition = {
         emptyLabel: 'Whole Drive'
       },
       options: (api, parentId) => driveBrowse(api, parentId, 'both'),
-      resolve: driveResolve
+      resolve: driveResolve,
+      // Described together with "Shared with me" below.
+      note: () => null
+    },
+    {
+      def: {
+        key: 'sharedWithMe',
+        label: 'Shared with me',
+        description:
+          'With a folder or file chosen above: whether Claude may also use everything others shared with this account (shared folders and shared drives). Without a limit it always can.',
+        kind: 'choice',
+        emptyLabel: 'Also allowed'
+      },
+      options: async () => [{ id: 'off', label: 'No shared files' }],
+      note: (values) =>
+        values.folderId
+          ? values.sharedWithMe === 'off'
+            ? `only the ${values.folderIdKind === 'file' ? 'file' : 'folder'} "${values.folderIdName || values.folderId}" (id ${values.folderId})`
+            : `the ${values.folderIdKind === 'file' ? 'file' : 'folder'} "${values.folderIdName || values.folderId}" (id ${values.folderId}) and everything shared with this account ("shared_with_me")`
+          : null
     }
   ],
   tools: [
@@ -285,15 +353,15 @@ export const driveService: ServiceDefinition = {
         const orderBy = args.in === 'name' ? 'modifiedTime desc' : ''
         const root = rootOf(api)
         if (!root || args.folderId) return listFiles(api, parts.join(' and '), args.limit, orderBy)
-        // Limited to a folder: search more widely, keep what lies inside it.
+        // Limited to a folder: search more widely, keep what lies inside it (or is shared, if allowed).
         const found = await listFiles(api, parts.join(' and '), 100, orderBy)
-        const check = insideCheck(api, root)
+        const check = accessCheck(api)
         const inside = []
         for (const file of found.files) {
           if (inside.length >= args.limit) break
           if (await check(file.id)) inside.push(file)
         }
-        return { files: inside, limitedTo: api.settings?.folderIdName ?? root }
+        return { files: inside, limitedTo: `${api.settings?.folderIdName ?? root}${sharedAllowed(api) ? ' and files shared with this account' : ''}` }
       }
     }),
     defineTool({
@@ -309,12 +377,13 @@ export const driveService: ServiceDefinition = {
       async run(args, api) {
         const root = rootOf(api)
         if (args.folderId) await requireInside(api, args.folderId)
+        const alsoShared = root && sharedAllowed(api) ? { alsoAllowed: 'Files shared with this account: drive_list_folder with folderId "shared_with_me".' } : {}
         if (root && rootIsFile(api) && (!args.folderId || args.folderId === root)) {
-          return { files: [summarize(await getFile(api, root))], limitedTo: `file "${api.settings?.folderIdName}"` }
+          return { files: [summarize(await getFile(api, root))], limitedTo: `file "${api.settings?.folderIdName}"`, ...alsoShared }
         }
         const folder = args.folderId || root
         if (folder === SHARED_WITH_ME) return listFiles(api, 'sharedWithMe = true', args.limit)
-        if (folder) return listFiles(api, `${q(folder)} in parents`, args.limit)
+        if (folder) return { ...(await listFiles(api, `${q(folder)} in parents`, args.limit)), ...(args.folderId ? {} : alsoShared) }
         // No folder: show where things are, as many people keep little in My Drive itself.
         const [myDrive, sharedWithMe, drives] = await Promise.all([
           listFiles(api, `'root' in parents`, args.limit),
@@ -333,10 +402,11 @@ export const driveService: ServiceDefinition = {
       name: 'drive_read_file',
       title: 'Read file',
       description:
-        'Read a file as text: Google Docs and Slides as text, Google Sheets as CSV of the first tab (use the Sheets tools for more), and plain text, CSV, JSON or Markdown files. Other files (PDF, images, Office) return their details and link only.',
+        'Read a file as text: Google Docs and Slides as text, Google Sheets as CSV of the first tab (use the Sheets tools for more), and plain text, CSV, JSON or Markdown files. Other files (PDF, images, Office) return their details and link only. Long files come in parts: pass the returned nextOffset to read on.',
       input: {
         fileId,
-        maxChars: z.number().int().min(1000).max(500_000).default(MAX_CHARS_DEFAULT)
+        maxChars: z.number().int().min(1000).max(500_000).default(MAX_CHARS_DEFAULT),
+        offset: z.number().int().min(0).default(0).describe('Character to start at, for reading a long file in parts.')
       },
       readOnly: true,
       async run(args, api) {
@@ -351,7 +421,7 @@ export const driveService: ServiceDefinition = {
           text = await api.text(`${API}/${id}/export?mimeType=${encodeURIComponent(exp.mime)}`)
           format = exp.as
         } else if (isText(file.mimeType)) {
-          if (Number(file.size ?? 0) > MAX_DOWNLOAD_BYTES) return { ...info, note: 'Too large to read here; open the link.' }
+          if (Number(file.size ?? 0) > MAX_DOWNLOAD_BYTES * 4) return { ...info, note: 'Too large to read here; open the link.' }
           text = await api.text(`${API}/${id}?alt=media&${ALL_DRIVES}`)
           format = 'text'
         } else {
@@ -360,8 +430,12 @@ export const driveService: ServiceDefinition = {
         return {
           ...info,
           format,
-          text: text.slice(0, args.maxChars),
-          ...(text.length > args.maxChars ? { truncated: true, totalChars: text.length } : {})
+          text: text.slice(args.offset, args.offset + args.maxChars),
+          ...(args.offset + args.maxChars < text.length
+            ? { truncated: true, totalChars: text.length, nextOffset: args.offset + args.maxChars }
+            : args.offset > 0
+              ? { totalChars: text.length }
+              : {})
         }
       }
     }),
