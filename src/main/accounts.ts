@@ -6,6 +6,7 @@ import { findService, listServices } from './services'
 import { checkFolder, displayPath } from './services/folder'
 import type { ApiClient, ServiceDefinition } from './services/types'
 import { accountError, hubEvents, setAccountError } from './status'
+import { SignInExpiredError } from './oauth/types'
 import { FEATURED_SERVERS, displayName, publisherOf, registryServer, sourceLabel, toCatalogEntry } from './connectors/registry'
 import { chooseSpec, setupForSpec, type ConnectorSpec } from './connectors/spec'
 import * as upstream from './connectors/upstream'
@@ -404,7 +405,21 @@ export async function removeAccount(accountId: string): Promise<void> {
   hubEvents.emit('changed')
 }
 
-/** Opens connections to all registry apps in the background so tool lists are ready. */
+/**
+ * Renews every sign-in now and then. Sign-ins in use stay valid, and one that Google no longer
+ * accepts shows up on the home screen right away instead of when Claude next needs it.
+ */
+export async function checkSignIns(): Promise<void> {
+  for (const account of listAccountInfos()) {
+    const integration = getIntegration(account.integrationId)
+    if (integration?.kind !== 'native' || integration.service.auth.type !== 'oauth') continue
+    await accessToken(account, integration.service, true).catch(() => undefined)
+  }
+  // Connectors that failed to connect (e.g. offline at start) get another try.
+  warmUpConnectors()
+}
+
+/** Opens connections to all connector apps in the background so tool lists are ready. */
 export function warmUpConnectors(): void {
   for (const integration of listIntegrations()) {
     if (integration.kind !== 'connector') continue
@@ -430,7 +445,8 @@ async function accessToken(account: AccountInfo, service: ServiceDefinition, for
           return fresh
         })
         .catch((error: Error) => {
-          setAccountError(account.id, 'Sign-in expired. Click Reconnect.')
+          // Only a sign-in Google itself rejects needs Reconnect; being offline does not.
+          if (error instanceof SignInExpiredError) setAccountError(account.id, 'Sign-in expired. Click Reconnect.')
           throw error
         })
         .finally(() => refreshing.delete(account.id))

@@ -3,7 +3,12 @@ export interface OAuthTokens {
   refreshToken: string
   expiresAt: number
   scope: string
+  /** The OAuth client that issued the tokens; refreshes must use the same one. */
+  clientId?: string
 }
+
+/** The provider says the sign-in is no longer valid (revoked, expired): only Reconnect helps. */
+export class SignInExpiredError extends Error {}
 
 export interface AuthorizationResult {
   tokens: OAuthTokens

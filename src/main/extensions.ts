@@ -19,6 +19,11 @@ export interface MailDestination {
 export interface HubExtension {
   /** Extra tools for the Google Sheets integration, e.g. for one team sheet. */
   sheetsTools?: ServiceTool[]
+  /**
+   * A Google OAuth client built into your copy of the app, so people using your build can sign in
+   * with Google without creating their own client. Never commit it: keep it in src/main/private/.
+   */
+  googleClient?: { clientId: string; clientSecret: string }
   /** Extra email agent permissions; one with a built-in id adds its tools to that one. */
   mailDestinations?: MailDestination[]
 }

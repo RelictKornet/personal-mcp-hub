@@ -74,6 +74,7 @@ export function App() {
             onOpenEntity={(entityId) => open({ page: 'entity', entityId })}
             onOpenMail={() => open({ page: 'mail' })}
             onOpenClaude={() => open({ page: 'claude' })}
+            onAddIntegration={(entityId) => setAdding({ placement: { entityId, categoryIds: [] }, integration: null })}
           />
         </main>
       )}

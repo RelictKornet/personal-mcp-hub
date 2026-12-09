@@ -4,6 +4,7 @@ import { timeAgo } from '../util'
 import { AppIcon } from './AppIcon'
 import { IntegrationCard } from './IntegrationCard'
 import { DeleteButton, NameForm, NavRow, PageHead } from './Nav'
+import { TodoList } from './TodoList'
 
 /** Accounts of every integration, with their integration. */
 const allAccounts = (state: HubState): { account: AccountInfo; integration: IntegrationInfo }[] =>
@@ -18,12 +19,15 @@ export function HomePage({
   state,
   onOpenEntity,
   onOpenMail,
-  onOpenClaude
+  onOpenClaude,
+  onAddIntegration
 }: {
   state: HubState
   onOpenEntity: (id: string) => void
   onOpenMail: () => void
   onOpenClaude: () => void
+  /** Opens the add dialog for an entity. */
+  onAddIntegration: (entityId: string) => void
 }) {
   const [creating, setCreating] = useState(false)
   const accounts = allAccounts(state)
@@ -32,6 +36,12 @@ export function HomePage({
 
   return (
     <>
+      <TodoList
+        state={state}
+        onCreateEntity={() => setCreating(true)}
+        onAddIntegration={onAddIntegration}
+        onOpenClaude={onOpenClaude}
+      />
       <div className="section-head">
         <h2>Entities</h2>
         {!creating && <button className="btn primary small" onClick={() => setCreating(true)}>New entity</button>}

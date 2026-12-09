@@ -218,6 +218,9 @@ if (!app.requestSingleInstanceLock()) {
     await startServer()
     await mailAgent.startMailAgent(app.getPath('userData'), { url: serverStatus.url, token: bearerToken })
     accounts.warmUpConnectors()
+    // Keep sign-ins alive and find expired ones early: shortly after start, then every 6 hours.
+    setTimeout(() => void accounts.checkSignIns(), 60_000)
+    setInterval(() => void accounts.checkSignIns(), 6 * 60 * 60_000)
     createWindow()
 
     app.on('activate', () => {

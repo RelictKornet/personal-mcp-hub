@@ -2,7 +2,8 @@ import { createHash, randomBytes } from 'node:crypto'
 import { shell } from 'electron'
 import { getJsonSecret, setJsonSecret } from '../keychain'
 import { startLoopback } from './loopback'
-import type { AuthorizationResult, OAuthProvider, OAuthTokens } from './types'
+import { extensions } from '../extensions'
+import { SignInExpiredError, type AuthorizationResult, type OAuthProvider, type OAuthTokens } from './types'
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
@@ -27,11 +28,27 @@ interface TokenResponse {
 
 const base64url = (buf: Buffer): string => buf.toString('base64url')
 
-function credentials(): ClientCredentials {
-  const creds = getJsonSecret<ClientCredentials>(CLIENT_KEY)
+/** A client built into this copy of the app (src/main/private/), if any. */
+const builtInClient = (): ClientCredentials | null => extensions.find((e) => e.googleClient)?.googleClient ?? null
+
+/**
+ * The OAuth client to use: the one that issued an account's tokens when given, otherwise your own
+ * (set in the app) or the built-in one.
+ */
+function credentials(clientId?: string): ClientCredentials {
+  const own = getJsonSecret<ClientCredentials>(CLIENT_KEY)
+  const builtIn = builtInClient()
+  if (clientId) {
+    if (own?.clientId === clientId) return own
+    if (builtIn?.clientId === clientId) return builtIn
+  }
+  const creds = own ?? builtIn
   if (!creds) throw new Error('Google OAuth client is not configured.')
   return creds
 }
+
+// Google's answers that mean the sign-in itself is gone; anything else (offline, server trouble) passes.
+const PERMANENT = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client', 'invalid_scope'])
 
 async function tokenRequest(params: Record<string, string>): Promise<TokenResponse> {
   const res = await fetch(TOKEN_URL, {
@@ -39,9 +56,10 @@ async function tokenRequest(params: Record<string, string>): Promise<TokenRespon
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(params)
   })
-  const body = (await res.json()) as TokenResponse
+  const body = (await res.json().catch(() => ({}))) as TokenResponse
   if (!res.ok || body.error) {
-    throw new Error(`Google token request failed: ${body.error_description ?? body.error ?? res.status}`)
+    const message = `Google token request failed: ${body.error_description ?? body.error ?? res.status}`
+    throw body.error && PERMANENT.has(body.error) ? new SignInExpiredError(message) : new Error(message)
   }
   return body
 }
@@ -52,7 +70,7 @@ export const googleProvider: OAuthProvider = {
   setupUrl: 'https://console.cloud.google.com/apis/credentials',
 
   isConfigured() {
-    return getJsonSecret<ClientCredentials>(CLIENT_KEY) !== null
+    return getJsonSecret<ClientCredentials>(CLIENT_KEY) !== null || builtInClient() !== null
   },
 
   setCredentials(clientId, clientSecret) {
@@ -112,7 +130,8 @@ export const googleProvider: OAuthProvider = {
           accessToken: token.access_token,
           refreshToken: token.refresh_token,
           expiresAt: Date.now() + token.expires_in * 1000,
-          scope: token.scope
+          scope: token.scope,
+          clientId
         }
       }
     } finally {
@@ -121,7 +140,7 @@ export const googleProvider: OAuthProvider = {
   },
 
   async refresh(tokens): Promise<OAuthTokens> {
-    const { clientId, clientSecret } = credentials()
+    const { clientId, clientSecret } = credentials(tokens.clientId)
     const token = await tokenRequest({
       refresh_token: tokens.refreshToken,
       client_id: clientId,
@@ -132,7 +151,8 @@ export const googleProvider: OAuthProvider = {
       accessToken: token.access_token,
       refreshToken: token.refresh_token ?? tokens.refreshToken,
       expiresAt: Date.now() + token.expires_in * 1000,
-      scope: token.scope ?? tokens.scope
+      scope: token.scope ?? tokens.scope,
+      clientId
     }
   },
 

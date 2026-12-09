@@ -29,16 +29,30 @@ npm run dist    # build dist/Personal MCP Hub-<version>.dmg (unsigned)
 
 The app keeps running when its window is closed so the MCP server stays reachable. Quit it with ⌘Q.
 
-## One-time Google setup (Calendar, Tasks, Sheets and Drive)
+## Google sign-in
 
-Google requires every app to have its own OAuth client, so you create one for yourself:
+Google needs an OAuth client to let an app sign in. There are two ways:
 
-1. Open [Google Cloud Console](https://console.cloud.google.com/), create a project.
-2. **APIs & Services → Library**: enable the *Google Calendar API*, the *Google Tasks API*, the *Google Sheets API* and the *Google Drive API*.
-3. **OAuth consent screen**: user type *External*, fill in the app name and your email.
-   Add each Google account you want to connect as a *test user*.
-4. **Credentials → Create credentials → OAuth client ID**, type **Desktop app**.
-5. In the hub open an entity, click **Add integration**, pick a Google app and paste the client ID and secret when asked.
+- **A build with a built-in client:** whoever builds the app can put a client into
+  `src/main/private/google-client.ts` (ignored by git), so the people using that build just sign in:
+
+  ```ts
+  import type { HubExtension } from '../extensions'
+  export const extension: HubExtension = { googleClient: { clientId: '…', clientSecret: '…' } }
+  ```
+
+- **Your own client:** with no built-in client, the app asks for one the first time you add a Google app:
+
+  1. Open [Google Cloud Console](https://console.cloud.google.com/), create a project.
+  2. **APIs & Services → Library**: enable the *Google Calendar API*, *Google Tasks API*, *Google Sheets API* and *Google Drive API*.
+  3. **OAuth consent screen** (Google Auth Platform → Branding / Audience): user type *External*, fill in the app name and a support email.
+  4. **Credentials → Create credentials → OAuth client ID**, type **Desktop app**.
+  5. In the hub open an entity, click **Add integration**, pick a Google app and paste the client ID and secret when asked.
+
+**Keep sign-ins from expiring:** while the consent screen's publishing status is *Testing*, Google ends every
+sign-in after 7 days. Click **Publish app** (Audience page) once. Google then shows an "unverified app" notice during
+sign-in (*Advanced → Go to …*), and sign-ins stay valid. The hub renews all sign-ins every few hours, and lists any
+that Google no longer accepts under **To do** on its home screen, with a Reconnect button.
 
 ## Google Sheets and Drive
 
@@ -48,11 +62,6 @@ The `sheets_*` tools create spreadsheets and read, write and format sheets (`she
 Without a limit, Sheets can use every spreadsheet the Google account can open, including those shared with it.
 A Drive account limited to a folder may still use everything shared with it (shared folders, shared drives) unless
 *Shared with me* is set to *No shared files*. Shortcuts to shared folders count as part of the folder they are in.
-
-> While the consent screen is in **Testing** status, Google expires refresh tokens after 7 days, so
-> accounts must be reconnected weekly. To avoid that, click **Publish app** on the consent screen.
-> Google then shows an "unverified app" warning during sign-in, which you can click through for
-> your own use.
 
 ## Email agent
 
