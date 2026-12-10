@@ -9,7 +9,10 @@ A small macOS app that connects your apps and accounts and exposes them to Claud
   agent's prompt. Accounts are named after their entity, so Claude knows which list belongs to what.
 - **Access per account:** for Claude (Claude Code in the terminal and other MCP clients) and, separately, for the
   email agent: *No access*, *Read*, *Write* or *Read & write*. Tools are offered only for accounts that allow them:
-  read tools need read access, every other tool needs write access. The email agent identifies itself with the
+  read tools need read access, every other tool needs write access. *Admin (sensitive)* tools (delete, share,
+  overwrite, clear, upload from the Mac, raw Sheets batch updates, and Notion's delete/cancel tools) need the separate
+  access level *Admin (sensitive)*, which no account has by default. In an account's **Settings** every tool is listed
+  under Read, Write or Admin (sensitive) and can be switched off per account for Claude and the email agent. The email agent identifies itself with the
   `X-Hub-Caller: mail-agent` header.
 - **Integrations:** Google Calendar, Google Tasks, Google Sheets and Google Drive (Google sign-in), Notion (through
   Notion's official remote MCP server, browser sign-in, no setup) and local folders on your Mac. Several accounts per app.

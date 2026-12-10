@@ -29,6 +29,8 @@ export interface ServiceTool<S extends z.ZodRawShape = z.ZodRawShape> {
   description: string
   input: S
   readOnly: boolean
+  /** Admin (sensitive): deletes, shares, overwrites or sends data elsewhere. Needs admin access. */
+  sensitive?: boolean
   run(args: z.infer<z.ZodObject<S>>, api: ApiClient): Promise<unknown>
 }
 

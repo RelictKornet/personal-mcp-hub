@@ -387,11 +387,19 @@ export const accessOf = (account: AccountInfo, caller: Caller): Access =>
  * Whether the caller may use a tool on this account: read tools need read access, the others write
  * access, and the tool must not be switched off for this account.
  */
-export function mayUse(account: AccountInfo, caller: Caller, readTool: boolean, toolName: string): boolean {
+export function mayUse(account: AccountInfo, caller: Caller, tool: { readOnly: boolean; sensitive: boolean; name: string }): boolean {
   const access = accessOf(account, caller)
-  if (access !== 'both' && access !== (readTool ? 'read' : 'write')) return false
-  return !account.settings.disabledTools[caller].includes(toolName)
+  const allowed = tool.sensitive ? access === 'admin' : access === 'admin' || access === 'both' || access === (tool.readOnly ? 'read' : 'write')
+  return allowed && !account.settings.disabledTools[caller].includes(tool.name)
 }
+
+// Tools from MCP servers (e.g. Notion) that count as admin (sensitive). Their own "destructive" hint
+// also marks ordinary edits, so the name decides.
+const SENSITIVE_NAME = /delete|cancel|trash|purge|remove|share|permission|restore[-_]version/i
+
+/** Whether a tool from an MCP server is admin (sensitive). */
+export const connectorToolSensitive = (tool: { name: string; annotations?: { readOnlyHint?: boolean } }): boolean =>
+  tool.annotations?.readOnlyHint !== true && SENSITIVE_NAME.test(tool.name)
 
 const MAX_TOOL_NAME = 64
 
@@ -406,7 +414,7 @@ export function hubToolName(integrationId: string, name: string): string {
 export async function listAccountTools(accountId: string): Promise<Omit<ToolInfo, 'agentUse'>[]> {
   const { account, integration } = requireAccount(accountId)
   if (integration.kind === 'native') {
-    return integration.service.tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: t.readOnly }))
+    return integration.service.tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: t.readOnly, sensitive: t.sensitive === true }))
   }
   const tools = await upstream.toolsFor(upstreamAccount(account, integration), 20_000)
   if (!tools) throw new Error(`${integration.name} did not answer. Reconnect it or try again.`)
@@ -414,11 +422,18 @@ export async function listAccountTools(accountId: string): Promise<Omit<ToolInfo
     name: hubToolName(integration.id, t.name),
     title: t.title ?? t.annotations?.title ?? t.name,
     description: t.description ?? '',
-    readOnly: t.annotations?.readOnlyHint === true
+    readOnly: t.annotations?.readOnlyHint === true,
+    sensitive: connectorToolSensitive(t)
   }))
 }
 
-export const ACCESS_LABELS: Record<Access, string> = { none: 'no access', read: 'read only', write: 'write only (cannot read)', both: 'read and write' }
+export const ACCESS_LABELS: Record<Access, string> = {
+  none: 'no access',
+  read: 'read only',
+  write: 'write only (cannot read)',
+  both: 'read and write',
+  admin: 'read, write and admin (sensitive) tools'
+}
 
 /** What the account is used as, e.g. "To-Do List, Data Storage"; empty when nothing is ticked. */
 export function usedAs(account: AccountInfo): string {
@@ -434,7 +449,7 @@ export function accountNotes(account: AccountInfo, caller?: Caller): string[] {
   const notes: string[] = []
   const role = usedAs(account)
   if (caller && role) notes.push(`used as ${role}`)
-  if (caller && accessOf(account, caller) !== 'both') notes.push(ACCESS_LABELS[accessOf(account, caller)])
+  if (caller && !['both', 'admin'].includes(accessOf(account, caller))) notes.push(ACCESS_LABELS[accessOf(account, caller)])
   if (integration?.kind === 'native') {
     for (const { def, note } of integration.service.settings ?? []) {
       const value = account.settings.values[def.key]

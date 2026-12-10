@@ -44,7 +44,7 @@ export const tasksService: ServiceDefinition = {
   id: 'google-tasks',
   name: 'Google Tasks',
   publisher: 'Google',
-  description: 'Read, create, complete and edit tasks in your Google Tasks lists.',
+  description: 'Read, create, complete, edit, move and delete tasks, and manage task lists.',
   auth: { type: 'oauth', provider: 'google', scopes: ['https://www.googleapis.com/auth/tasks'] },
   settings: [
     {
@@ -159,9 +159,89 @@ export const tasksService: ServiceDefinition = {
       description: 'Delete a task permanently.',
       input: { tasklist: listId, taskId: z.string() },
       readOnly: false,
+      sensitive: true,
       async run(args, api) {
         await api.text(taskUrl(list(args.tasklist, api), args.taskId), { method: 'DELETE' })
         return { deleted: args.taskId }
+      }
+    }),
+    defineTool({
+      name: 'tasks_move_task',
+      title: 'Move task',
+      description: 'Move a task: make it a subtask of another task, change its position, or move it to another list.',
+      input: {
+        tasklist: listId,
+        taskId: z.string(),
+        parentId: z.string().optional().describe('New parent task; omit to make it a top-level task.'),
+        afterTaskId: z.string().optional().describe('Put it right after this task; omit to put it first.'),
+        toTasklist: z.string().optional().describe('Move it to this task list.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        const from = list(args.tasklist, api)
+        const params = new URLSearchParams()
+        if (args.parentId) params.set('parent', args.parentId)
+        if (args.afterTaskId) params.set('previous', args.afterTaskId)
+        if (args.toTasklist && args.toTasklist !== from) params.set('destinationTasklist', list(args.toTasklist, api))
+        const task = await api.json<Task>(`${taskUrl(from, args.taskId)}/move?${params}`, { method: 'POST' })
+        return summarize(task)
+      }
+    }),
+    defineTool({
+      name: 'tasks_create_tasklist',
+      title: 'Create task list',
+      description: 'Create a new task list.',
+      input: { title: z.string().min(1) },
+      readOnly: false,
+      async run(args, api) {
+        if (api.settings?.tasklist) throw new Error(`This Tasks account is limited to the list "${api.settings.tasklistName}"; it cannot create lists.`)
+        const res = await api.json<{ id: string; title: string }>(`${API}/users/@me/lists`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: args.title })
+        })
+        return { id: res.id, title: res.title }
+      }
+    }),
+    defineTool({
+      name: 'tasks_rename_tasklist',
+      title: 'Rename task list',
+      description: 'Rename a task list.',
+      input: { tasklist: z.string(), title: z.string().min(1) },
+      readOnly: false,
+      async run(args, api) {
+        const res = await api.json<{ id: string; title: string }>(`${API}/users/@me/lists/${encodeURIComponent(list(args.tasklist, api))}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: args.title })
+        })
+        return { id: res.id, title: res.title }
+      }
+    }),
+    defineTool({
+      name: 'tasks_clear_completed',
+      title: 'Clear completed tasks',
+      description: 'Hide all completed tasks of a list for good (they no longer show in Google Tasks).',
+      input: { tasklist: listId },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        const id = list(args.tasklist, api)
+        await api.text(`${API}/lists/${encodeURIComponent(id)}/clear`, { method: 'POST' })
+        return { cleared: id }
+      }
+    }),
+    defineTool({
+      name: 'tasks_delete_tasklist',
+      title: 'Delete task list',
+      description: 'Delete a task list with all its tasks.',
+      input: { tasklist: z.string() },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        const id = list(args.tasklist, api)
+        await api.text(`${API}/users/@me/lists/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        return { deleted: id }
       }
     })
   ]

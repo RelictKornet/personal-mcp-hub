@@ -312,7 +312,8 @@ interface AccountRow {
   settings?: string
 }
 
-export const isAccess = (value: unknown): value is Access => value === 'none' || value === 'read' || value === 'write' || value === 'both'
+export const isAccess = (value: unknown): value is Access =>
+  value === 'none' || value === 'read' || value === 'write' || value === 'both' || value === 'admin'
 
 export function parseSettings(value: unknown): AccountSettings {
   let raw: Partial<AccountSettings> = {}

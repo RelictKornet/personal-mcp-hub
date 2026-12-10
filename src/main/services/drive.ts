@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readFile, stat } from 'node:fs/promises'
+import { basename } from 'node:path'
 import { z } from 'zod'
 import type { SettingOption } from '@shared/types'
 import { defineTool, type ApiClient, type ServiceDefinition } from './types'
@@ -285,7 +287,7 @@ export const driveService: ServiceDefinition = {
   id: 'google-drive',
   name: 'Google Drive',
   publisher: 'Google',
-  description: 'Search, read and organise files in Google Drive and shared drives, and create new files and folders.',
+  description: 'Search, read, organise, copy, share and trash files in Google Drive and shared drives, and create new files and folders.',
   auth: { type: 'oauth', provider: 'google', scopes: ['https://www.googleapis.com/auth/drive'] },
   settings: [
     {
@@ -519,6 +521,174 @@ export const driveService: ServiceDefinition = {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(args.newName ? { name: args.newName } : {})
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_copy',
+      title: 'Copy file',
+      description: 'Make a copy of a file, optionally with a new name or in another folder.',
+      input: {
+        fileId,
+        newName: z.string().min(1).optional(),
+        toFolderId: z.string().optional().describe('Folder for the copy; next to the original if omitted.')
+      },
+      readOnly: false,
+      async run(args, api) {
+        noNewFiles(api)
+        await requireInside(api, args.fileId)
+        if (args.toFolderId) await requireInside(api, args.toFolderId)
+        const file = await api.json<DriveFile>(`${API}/${encodeURIComponent(args.fileId)}/copy?fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...(args.newName ? { name: args.newName } : {}), ...(args.toFolderId ? { parents: [args.toFolderId] } : {}) })
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_restore_from_trash',
+      title: 'Restore from trash',
+      description: 'Take a file or folder back out of the trash.',
+      input: { fileId },
+      readOnly: false,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        const file = await api.json<DriveFile>(`${API}/${encodeURIComponent(args.fileId)}?fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trashed: false })
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_list_permissions',
+      title: 'Who has access',
+      description: 'List who can open a file or folder and with which role.',
+      input: { fileId },
+      readOnly: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        return api.json(
+          `${API}/${encodeURIComponent(args.fileId)}/permissions?fields=permissions(id,type,role,emailAddress,domain,displayName,deleted)&${ALL_DRIVES}`
+        )
+      }
+    }),
+    defineTool({
+      name: 'drive_update_file',
+      title: 'Replace file content',
+      description:
+        'Replace the whole content of a text file or Google Doc with new text. The old content stays only in the version history.',
+      input: { fileId, content: z.string() },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        const current = await getFile(api, args.fileId)
+        const isDoc = current.mimeType === 'application/vnd.google-apps.document'
+        if (!isDoc && !isText(current.mimeType)) throw new Error(`Only text files and Google Docs can be replaced with text; this is ${current.mimeType}.`)
+        const file = await api.json<DriveFile>(`${UPLOAD}/${encodeURIComponent(args.fileId)}?uploadType=media&fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': `${isDoc ? 'text/plain' : current.mimeType}; charset=UTF-8` },
+          body: args.content
+        })
+        return summarize(file)
+      }
+    }),
+    defineTool({
+      name: 'drive_trash',
+      title: 'Move to trash',
+      description: 'Move a file or folder to the Drive trash. Drive deletes it for good after 30 days.',
+      input: { fileId },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        if (rootOf(api) === args.fileId) throw new Error('The account\'s own folder or file cannot be trashed from here.')
+        const file = await api.json<DriveFile>(`${API}/${encodeURIComponent(args.fileId)}?fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ trashed: true })
+        })
+        return { trashed: summarize(file) }
+      }
+    }),
+    defineTool({
+      name: 'drive_share',
+      title: 'Share',
+      description: 'Give a person, a whole domain or anyone with the link access to a file or folder.',
+      input: {
+        fileId,
+        with: z.enum(['user', 'domain', 'anyone']).default('user'),
+        email: z.string().optional().describe('For "user": the person\'s email.'),
+        domain: z.string().optional().describe('For "domain": e.g. tum.de.'),
+        role: z.enum(['reader', 'commenter', 'writer']).default('reader'),
+        notify: z.boolean().default(true).describe('For "user": send them an email.')
+      },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        if (args.with === 'user' && !args.email) throw new Error('Give the email of the person to share with.')
+        if (args.with === 'domain' && !args.domain) throw new Error('Give the domain to share with.')
+        const body = {
+          type: args.with,
+          role: args.role,
+          ...(args.with === 'user' ? { emailAddress: args.email } : {}),
+          ...(args.with === 'domain' ? { domain: args.domain } : {})
+        }
+        const notify = args.with === 'user' ? `sendNotificationEmail=${args.notify}&` : ''
+        return api.json(`${API}/${encodeURIComponent(args.fileId)}/permissions?${notify}${ALL_DRIVES}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        })
+      }
+    }),
+    defineTool({
+      name: 'drive_unshare',
+      title: 'Remove access',
+      description: 'Remove someone\'s access to a file or folder; permissionId comes from drive_list_permissions.',
+      input: { fileId, permissionId: z.string() },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        await requireInside(api, args.fileId)
+        await api.text(`${API}/${encodeURIComponent(args.fileId)}/permissions/${encodeURIComponent(args.permissionId)}?${ALL_DRIVES}`, { method: 'DELETE' })
+        return { removed: args.permissionId }
+      }
+    }),
+    defineTool({
+      name: 'drive_upload_local_file',
+      title: 'Upload a file from this Mac',
+      description: 'Upload a file from this Mac (absolute path, up to 50 MB) to Drive, unchanged.',
+      input: {
+        path: z.string().describe('Absolute path on this Mac, e.g. /Users/me/Documents/report.pdf.'),
+        name: z.string().optional().describe('Name in Drive; the file name if omitted.'),
+        folderId: z.string().optional().describe('Folder to upload into; the account\'s folder (or My Drive top level) if omitted.')
+      },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        noNewFiles(api)
+        const parent = args.folderId || rootOf(api)
+        if (args.folderId) await requireInside(api, args.folderId)
+        const info = await stat(args.path).catch(() => null)
+        if (!info?.isFile()) throw new Error(`${args.path} is not a file.`)
+        if (info.size > 50 * 1024 * 1024) throw new Error('The file is larger than 50 MB.')
+        const metadata = { name: args.name || basename(args.path), ...(parent ? { parents: [parent] } : {}) }
+        const boundary = `hub-${randomUUID()}`
+        const body = Buffer.concat([
+          Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(metadata)}\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`),
+          await readFile(args.path),
+          Buffer.from(`\r\n--${boundary}--`)
+        ])
+        const file = await api.json<DriveFile>(`${UPLOAD}?uploadType=multipart&fields=${FIELDS}&${ALL_DRIVES}`, {
+          method: 'POST',
+          headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+          body
         })
         return summarize(file)
       }

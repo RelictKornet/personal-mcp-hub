@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
-import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, hubToolName, listAccountInfos, listIntegrations, mayUse, upstreamAccount, usedAs, type Caller, type Integration } from '../accounts'
+import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, hubToolName, connectorToolSensitive, listAccountInfos, listIntegrations, mayUse, upstreamAccount, usedAs, type Caller, type Integration } from '../accounts'
 import { handleOAuthCallback } from '../connectors/oauth'
 import * as upstream from '../connectors/upstream'
 import * as db from '../db'
@@ -108,7 +108,7 @@ function nativeTools(integration: Extract<Integration, { kind: 'native' }>, all:
   const { service } = integration
   return service.tools.flatMap((tool) => {
     // Only accounts the caller may use this tool on; a tool no account allows is left out.
-    const accounts = all.filter((a) => mayUse(a, caller, tool.readOnly, tool.name))
+    const accounts = all.filter((a) => mayUse(a, caller, { readOnly: tool.readOnly, sensitive: tool.sensitive === true, name: tool.name }))
     if (accounts.length === 0) return []
     const schema = z.object(tool.input)
     const jsonSchema = z.toJSONSchema(schema, { io: 'input' }) as Tool['inputSchema'] & { $schema?: string }
@@ -120,7 +120,7 @@ function nativeTools(integration: Extract<Integration, { kind: 'native' }>, all:
         title: `${service.name}: ${tool.title}`,
         description: `${tool.description}\n\nConnected ${service.name} accounts: ${describeAccounts(accounts, caller)}.`,
         inputSchema: jsonSchema,
-        annotations: { readOnlyHint: tool.readOnly, openWorldHint: true }
+        annotations: { readOnlyHint: tool.readOnly, destructiveHint: tool.sensitive === true, openWorldHint: true }
       },
       async call({ account: requested, ...args }) {
         const account = resolveAccount(accounts, requested, service.name, caller, all, tool.readOnly)
@@ -152,7 +152,8 @@ async function connectorTools(integration: Extract<Integration, { kind: 'connect
     // Tools that do not say they only read count as writing.
     const readTool = tool.annotations?.readOnlyHint === true
     const name = hubToolName(integration.id, tool.name)
-    const available = offered.filter((t) => mayUse(t.account, caller, readTool, name))
+    const sensitive = connectorToolSensitive(tool)
+    const available = offered.filter((t) => mayUse(t.account, caller, { readOnly: readTool, sensitive, name }))
     if (available.length === 0) return []
     const available_accounts = available.map((t) => t.account)
     const properties = tool.inputSchema.properties ?? {}

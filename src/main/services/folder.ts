@@ -1,4 +1,5 @@
-import { appendFile, lstat, mkdir, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises'
+import { shell } from 'electron'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
@@ -132,7 +133,7 @@ export const folderService: ServiceDefinition = {
   id: 'local-folder',
   name: 'Local Folder',
   publisher: 'This Mac',
-  description: 'A folder or file on this Mac: list, read, search and write files, e.g. notes, to-do files or documents.',
+  description: 'A folder or file on this Mac: list, read, search, write, move and delete files, e.g. notes, to-do files or documents.',
   auth: { type: 'folder' },
   settings: [
     {
@@ -252,11 +253,11 @@ export const folderService: ServiceDefinition = {
       name: 'folder_write',
       title: 'Write a file',
       description:
-        'Create a text file in a local folder, or append to / overwrite an existing one. Missing subfolders are created. Never overwrites unless mode is "overwrite".',
+        'Create a text file in a local folder, or append to an existing one. Missing subfolders are created. Never overwrites (that is folder_overwrite_file).',
       input: {
         path: z.string().describe('File path relative to the folder, e.g. "Notes/2026-12-09 Call.md".'),
         content: z.string(),
-        mode: z.enum(['create', 'append', 'overwrite']).default('create').describe('"create" fails if the file exists.')
+        mode: z.enum(['create', 'append']).default('create').describe('"create" fails if the file exists.')
       },
       readOnly: false,
       async run({ path, content, mode }, api) {
@@ -265,17 +266,87 @@ export const folderService: ServiceDefinition = {
         const root = only ? dirname(only) : configured
         const file = only ? onlyTheFile(only, path) : await inside(root, path, false)
         if (file === root) throw new Error('Give a file name.')
-        if (only && mode === 'create') throw new Error(`${basename(only)} exists. Use mode "append" or "overwrite".`)
+        if (only && mode === 'create') throw new Error(`${basename(only)} exists. Use mode "append".`)
         if (!only) {
           await mkdir(dirname(file), { recursive: true })
           await inside(root, path, false)
         }
         if (mode === 'append') await appendFile(file, content)
-        else await writeFile(file, content, { flag: mode === 'create' ? 'wx' : 'w' }).catch((error) => {
-          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${path} already exists. Use mode "append" or "overwrite".`)
+        else await writeFile(file, content, { flag: 'wx' }).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${path} already exists. Use mode "append".`)
           throw error
         })
         return { saved: rel(root, file), mode }
+      }
+    }),
+    defineTool({
+      name: 'folder_create_folder',
+      title: 'Create folder',
+      description: 'Create a subfolder (and any missing folders above it) in a local folder.',
+      input: { path: z.string().min(1).describe('Folder path relative to the folder, e.g. "Notes/2026".') },
+      readOnly: false,
+      async run({ path }, api) {
+        const root = rootOf(api)
+        if (await singleFile(root)) throw new Error('This account is limited to one file; it cannot create folders.')
+        const dir = await inside(root, path, false)
+        if (dir === root) throw new Error('Give a folder name.')
+        await mkdir(dir, { recursive: true })
+        await inside(root, path, true)
+        return { created: rel(root, dir) }
+      }
+    }),
+    defineTool({
+      name: 'folder_move',
+      title: 'Move or rename',
+      description: 'Move or rename a file or subfolder inside the folder. Never replaces an existing file.',
+      input: {
+        from: z.string().min(1).describe('Current path relative to the folder.'),
+        to: z.string().min(1).describe('New path relative to the folder.')
+      },
+      readOnly: false,
+      async run({ from, to }, api) {
+        const root = rootOf(api)
+        if (await singleFile(root)) throw new Error('This account is limited to one file; it cannot move it.')
+        const source = await inside(root, from, true)
+        const target = await inside(root, to, false)
+        if (source === root || target === root) throw new Error('The folder itself cannot be moved.')
+        if (await lstat(target).catch(() => null)) throw new Error(`${to} already exists.`)
+        await mkdir(dirname(target), { recursive: true })
+        await rename(source, target)
+        return { moved: rel(root, source), to: rel(root, target) }
+      }
+    }),
+    defineTool({
+      name: 'folder_overwrite_file',
+      title: 'Overwrite a file',
+      description: 'Replace the whole content of an existing text file. The old content is lost.',
+      input: { path: z.string().describe('File path relative to the folder.'), content: z.string() },
+      readOnly: false,
+      sensitive: true,
+      async run({ path, content }, api) {
+        const configured = rootOf(api)
+        const only = await singleFile(configured)
+        const root = only ? dirname(only) : configured
+        const file = only ? onlyTheFile(only, path) : await inside(root, path, true)
+        if (!(await stat(file)).isFile()) throw new Error(`${path} is not a file.`)
+        await writeFile(file, content)
+        return { overwritten: rel(root, file) }
+      }
+    }),
+    defineTool({
+      name: 'folder_delete',
+      title: 'Move to Trash',
+      description: 'Move a file or subfolder to the macOS Trash (it can be put back from there).',
+      input: { path: z.string().min(1).describe('Path relative to the folder.') },
+      readOnly: false,
+      sensitive: true,
+      async run({ path }, api) {
+        const root = rootOf(api)
+        if (await singleFile(root)) throw new Error('This account is limited to one file; it cannot delete it.')
+        const target = await inside(root, path, true)
+        if (target === root) throw new Error('The folder itself cannot be deleted.')
+        await shell.trashItem(target)
+        return { trashed: rel(root, target) }
       }
     })
   ]

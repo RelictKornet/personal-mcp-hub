@@ -50,8 +50,11 @@ export interface AccountInfo {
   error?: string
 }
 
-/** What an AI may do with an account: nothing, only read, only write, or both. */
-export type Access = 'none' | 'read' | 'write' | 'both'
+/**
+ * What an AI may do with an account: nothing, only read, only write, both, or everything including
+ * the admin (sensitive) tools that delete, share or overwrite.
+ */
+export type Access = 'none' | 'read' | 'write' | 'both' | 'admin'
 
 /** Per-account settings every integration has, plus app-specific values. */
 export interface AccountSettings {
@@ -75,6 +78,8 @@ export interface ToolInfo {
   description: string
   /** Only reads; every other tool counts as writing. */
   readOnly: boolean
+  /** Admin (sensitive): deletes, shares or overwrites; needs admin access. */
+  sensitive: boolean
   /** When the email agent can use it: on every email, only in the chat about an email, or never. */
   agentUse: 'auto' | 'chat' | 'never'
 }

@@ -40,6 +40,15 @@ const cells = z
 const valuesUrl = (id: string, range: string): string =>
   `${API}/${encodeURIComponent(id)}/values/${encodeURIComponent(range)}`
 
+/** Sends batchUpdate requests to a spreadsheet the account may use. */
+async function batch<T = unknown>(api: ApiClient, spreadsheet: string | undefined, requests: Record<string, unknown>[]): Promise<T> {
+  return api.json<T>(`${API}/${encodeURIComponent(await sheetFor(spreadsheet, api))}:batchUpdate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ requests })
+  })
+}
+
 export const sheetsService: ServiceDefinition = {
   id: 'google-sheets',
   name: 'Google Sheets',
@@ -239,15 +248,111 @@ export const sheetsService: ServiceDefinition = {
       name: 'sheets_batch_update',
       title: 'Batch update',
       description:
-        'Send raw spreadsheets.batchUpdate requests (formatting, tabs, merges, conditional formats, charts, notes). Applied in order, all or nothing.',
+        'Send raw spreadsheets.batchUpdate requests (formatting, tabs, merges, conditional formats, charts, notes). Applied in order, all or nothing. Can also delete tabs and data, so it counts as admin; prefer the specific tools.',
       input: { spreadsheetId, requests: z.array(z.record(z.string(), z.unknown())) },
       readOnly: false,
+      sensitive: true,
       async run(args, api) {
         return api.json(`${API}/${encodeURIComponent(await sheetFor(args.spreadsheetId, api))}:batchUpdate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ requests: args.requests })
         })
+      }
+    }),
+    defineTool({
+      name: 'sheets_rename_spreadsheet',
+      title: 'Rename spreadsheet',
+      description: 'Change the title of a spreadsheet.',
+      input: { spreadsheetId, title: z.string().min(1) },
+      readOnly: false,
+      async run(args, api) {
+        await batch(api, args.spreadsheetId, [{ updateSpreadsheetProperties: { properties: { title: args.title }, fields: 'title' } }])
+        return { title: args.title }
+      }
+    }),
+    defineTool({
+      name: 'sheets_rename_tab',
+      title: 'Rename tab',
+      description: 'Rename a tab. sheetId comes from sheets_get_spreadsheet.',
+      input: { spreadsheetId, sheetId: z.number().int(), title: z.string().min(1) },
+      readOnly: false,
+      async run(args, api) {
+        await batch(api, args.spreadsheetId, [{ updateSheetProperties: { properties: { sheetId: args.sheetId, title: args.title }, fields: 'title' } }])
+        return { sheetId: args.sheetId, title: args.title }
+      }
+    }),
+    defineTool({
+      name: 'sheets_copy_tab',
+      title: 'Copy tab',
+      description: 'Duplicate a tab inside the same spreadsheet.',
+      input: { spreadsheetId, sheetId: z.number().int(), newTitle: z.string().optional() },
+      readOnly: false,
+      async run(args, api) {
+        const res = await batch<{ replies: { duplicateSheet: { properties: unknown } }[] }>(api, args.spreadsheetId, [
+          { duplicateSheet: { sourceSheetId: args.sheetId, ...(args.newTitle ? { newSheetName: args.newTitle } : {}) } }
+        ])
+        return res.replies[0].duplicateSheet.properties
+      }
+    }),
+    defineTool({
+      name: 'sheets_insert_rows_columns',
+      title: 'Insert rows or columns',
+      description: 'Insert empty rows or columns. Indexes start at 0: rows 0–1 are rows 1 and 2 in the UI, columns 0–1 are A and B.',
+      input: {
+        spreadsheetId,
+        sheetId: z.number().int(),
+        dimension: z.enum(['ROWS', 'COLUMNS']),
+        startIndex: z.number().int().min(0),
+        count: z.number().int().min(1).max(10_000)
+      },
+      readOnly: false,
+      async run(args, api) {
+        const range = { sheetId: args.sheetId, dimension: args.dimension, startIndex: args.startIndex, endIndex: args.startIndex + args.count }
+        await batch(api, args.spreadsheetId, [{ insertDimension: { range, inheritFromBefore: args.startIndex > 0 } }])
+        return { inserted: range }
+      }
+    }),
+    defineTool({
+      name: 'sheets_clear_values',
+      title: 'Clear range',
+      description: 'Remove all values (not formatting) from a range.',
+      input: { spreadsheetId, range: z.string().describe("A1 range with tab name, e.g. \"'Plan'!A2:F\".") },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        return api.json(`${valuesUrl(await sheetFor(args.spreadsheetId, api), args.range)}:clear`, { method: 'POST' })
+      }
+    }),
+    defineTool({
+      name: 'sheets_delete_rows_columns',
+      title: 'Delete rows or columns',
+      description: 'Delete rows or columns with their contents. Indexes start at 0 (row 0 is row 1 in the UI).',
+      input: {
+        spreadsheetId,
+        sheetId: z.number().int(),
+        dimension: z.enum(['ROWS', 'COLUMNS']),
+        startIndex: z.number().int().min(0),
+        count: z.number().int().min(1).max(10_000)
+      },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        const range = { sheetId: args.sheetId, dimension: args.dimension, startIndex: args.startIndex, endIndex: args.startIndex + args.count }
+        await batch(api, args.spreadsheetId, [{ deleteDimension: { range } }])
+        return { deleted: range }
+      }
+    }),
+    defineTool({
+      name: 'sheets_delete_tab',
+      title: 'Delete tab',
+      description: 'Delete a tab with everything on it.',
+      input: { spreadsheetId, sheetId: z.number().int() },
+      readOnly: false,
+      sensitive: true,
+      async run(args, api) {
+        await batch(api, args.spreadsheetId, [{ deleteSheet: { sheetId: args.sheetId } }])
+        return { deleted: args.sheetId }
       }
     })
   ]
