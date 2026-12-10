@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AccountInfo, SettingDef, SettingOption } from '@shared/types'
 import { errorMessage } from '../util'
+import { ToolList } from './ToolList'
 
 type Save = (changes: Parameters<typeof window.hub.updateAccountSettings>[1]) => Promise<void>
 
@@ -230,6 +231,8 @@ export function AccountSettingsPanel({ account, defs, onClose }: { account: Acco
           </div>
         </div>
       ))}
+
+      <ToolList account={account} save={save} />
 
       <div className="setting">
         <div className="setting-head">

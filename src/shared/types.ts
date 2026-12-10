@@ -61,8 +61,22 @@ export interface AccountSettings {
   claudeAccess: Access
   /** What the email agent may do with this account. */
   agentAccess: Access
+  /** Single tools switched off for this account, on top of the access above (hub tool names). */
+  disabledTools: { claude: string[]; agent: string[] }
   /** App-specific settings by key (see SettingDef), each with "<key>Name" for display. */
   values: Record<string, string>
+}
+
+/** One tool an account offers, for switching it on or off per account. */
+export interface ToolInfo {
+  /** Hub tool name, e.g. calendar_create_event. */
+  name: string
+  title: string
+  description: string
+  /** Only reads; every other tool counts as writing. */
+  readOnly: boolean
+  /** When the email agent can use it: on every email, only in the chat about an email, or never. */
+  agentUse: 'auto' | 'chat' | 'never'
 }
 
 /** An app-specific account setting, e.g. the Drive folder or default task list. */
@@ -246,6 +260,8 @@ export interface HubApi {
   deleteEntity(id: string): Promise<void>
   moveAccount(accountId: string, placement: Placement): Promise<void>
   updateAccountSettings(accountId: string, changes: Partial<Omit<AccountSettings, 'values'>> & { values?: Record<string, string> }): Promise<void>
+  /** Every tool the account's app offers; may start the app's server. */
+  listAccountTools(accountId: string): Promise<ToolInfo[]>
   /** Choices for an app-specific setting; parentId opens a folder. */
   settingOptions(accountId: string, key: string, parentId?: string): Promise<SettingOption[]>
   cancelAuthorization(): Promise<void>

@@ -10,7 +10,7 @@ import { SignInExpiredError } from './oauth/types'
 import { FEATURED_SERVERS, displayName, publisherOf, registryServer, sourceLabel, toCatalogEntry } from './connectors/registry'
 import { chooseSpec, setupForSpec, type ConnectorSpec } from './connectors/spec'
 import * as upstream from './connectors/upstream'
-import type { Access, AccountInfo, AccountSettings, AddTarget, CatalogEntry, IntegrationInfo, Placement, SettingOption, SetupInfo } from '@shared/types'
+import type { Access, AccountInfo, AccountSettings, AddTarget, ToolInfo, CatalogEntry, IntegrationInfo, Placement, SettingOption, SetupInfo } from '@shared/types'
 
 /** A built-in service with hand-written tools, or an MCP server installed from the registry. */
 export type Integration =
@@ -313,6 +313,10 @@ export async function updateAccountSettings(accountId: string, changes: Settings
     if (!db.isAccess(changes[key])) throw new Error('Access must be none, read, write or both.')
     next[key] = changes[key]
   }
+  if (changes.disabledTools !== undefined) {
+    const clean = (v: unknown): string[] => (Array.isArray(v) ? [...new Set(v.map(String))].slice(0, 500) : [])
+    next.disabledTools = { claude: clean(changes.disabledTools.claude), agent: clean(changes.disabledTools.agent) }
+  }
   const defs = integration.kind === 'native' ? (integration.service.settings ?? []).map((s) => s.def) : []
   for (const [key, raw] of Object.entries(changes.values ?? {})) {
     const value = String(raw ?? '')
@@ -379,10 +383,39 @@ export type Caller = 'claude' | 'agent'
 export const accessOf = (account: AccountInfo, caller: Caller): Access =>
   caller === 'agent' ? account.settings.agentAccess : account.settings.claudeAccess
 
-/** Whether the caller may use a tool on this account: read tools need read access, the others write access. */
-export function mayUse(account: AccountInfo, caller: Caller, readTool: boolean): boolean {
+/**
+ * Whether the caller may use a tool on this account: read tools need read access, the others write
+ * access, and the tool must not be switched off for this account.
+ */
+export function mayUse(account: AccountInfo, caller: Caller, readTool: boolean, toolName: string): boolean {
   const access = accessOf(account, caller)
-  return access === 'both' || access === (readTool ? 'read' : 'write')
+  if (access !== 'both' && access !== (readTool ? 'read' : 'write')) return false
+  return !account.settings.disabledTools[caller].includes(toolName)
+}
+
+const MAX_TOOL_NAME = 64
+
+/** Prefixes upstream tool names with the app id unless they already start with it. */
+export function hubToolName(integrationId: string, name: string): string {
+  const prefix = integrationId.replace(/-/g, '_')
+  const full = name.toLowerCase().replace(/-/g, '_').startsWith(prefix) ? name : `${prefix}_${name}`
+  return full.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_TOOL_NAME)
+}
+
+/** Every tool the account's app offers, by hub tool name. Apps from the registry are started for this. */
+export async function listAccountTools(accountId: string): Promise<Omit<ToolInfo, 'agentUse'>[]> {
+  const { account, integration } = requireAccount(accountId)
+  if (integration.kind === 'native') {
+    return integration.service.tools.map((t) => ({ name: t.name, title: t.title, description: t.description, readOnly: t.readOnly }))
+  }
+  const tools = await upstream.toolsFor(upstreamAccount(account, integration), 20_000)
+  if (!tools) throw new Error(`${integration.name} did not answer. Reconnect it or try again.`)
+  return tools.map((t) => ({
+    name: hubToolName(integration.id, t.name),
+    title: t.title ?? t.annotations?.title ?? t.name,
+    description: t.description ?? '',
+    readOnly: t.annotations?.readOnlyHint === true
+  }))
 }
 
 export const ACCESS_LABELS: Record<Access, string> = { none: 'no access', read: 'read only', write: 'write only (cannot read)', both: 'read and write' }

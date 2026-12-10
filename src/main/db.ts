@@ -322,7 +322,15 @@ export function parseSettings(value: unknown): AccountSettings {
     // Unreadable settings count as none.
   }
   const claudeAccess = isAccess(raw.claudeAccess) ? raw.claudeAccess : (raw as { readOnly?: boolean }).readOnly === true ? 'read' : 'both'
-  return { notes: raw.notes ?? '', claudeAccess, agentAccess: isAccess(raw.agentAccess) ? raw.agentAccess : 'none', values: raw.values ?? {} }
+  const names = (v: unknown): string[] => (Array.isArray(v) ? v.filter((n): n is string => typeof n === 'string') : [])
+  const disabled = (raw.disabledTools ?? {}) as Partial<AccountSettings['disabledTools']>
+  return {
+    notes: raw.notes ?? '',
+    claudeAccess,
+    agentAccess: isAccess(raw.agentAccess) ? raw.agentAccess : 'none',
+    disabledTools: { claude: names(disabled.claude), agent: names(disabled.agent) },
+    values: raw.values ?? {}
+  }
 }
 
 export function setAccountSettings(id: string, settings: AccountSettings): void {

@@ -94,6 +94,14 @@ const DESTINATIONS: MailDestination[] = (() => {
   return all
 })()
 
+/** When the email agent can use a tool of an app: on every email, only in the chat about one, or never. */
+export function agentToolUse(integrationId: string, tool: string): 'auto' | 'chat' | 'never' {
+  const d = DESTINATIONS.find((x) => x.id === integrationId && !x.local)
+  if (d?.tools.includes(tool)) return 'auto'
+  if (d?.chatTools?.includes(tool)) return 'chat'
+  return 'never'
+}
+
 export const DEFAULT_PROMPT = `You turn my incoming email into tasks.
 
 Create a task only when the email asks me to do something, or names a deadline, appointment or payment I have to act on. Newsletters, notifications, receipts, marketing and FYI messages need no task.

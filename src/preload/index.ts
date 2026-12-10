@@ -17,6 +17,7 @@ const api: HubApi = {
   deleteEntity: (id) => ipcRenderer.invoke('delete-entity', id),
   moveAccount: (id, placement) => ipcRenderer.invoke('move-account', id, placement),
   updateAccountSettings: (id, changes) => ipcRenderer.invoke('update-account-settings', id, changes),
+  listAccountTools: (id) => ipcRenderer.invoke('list-account-tools', id),
   settingOptions: (id, key, parentId) => ipcRenderer.invoke('setting-options', id, key, parentId),
   cancelAuthorization: () => ipcRenderer.invoke('cancel-authorization'),
   reconnectAccount: (accountId) => ipcRenderer.invoke('reconnect-account', accountId),

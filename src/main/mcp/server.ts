@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
-import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, listAccountInfos, listIntegrations, mayUse, upstreamAccount, usedAs, type Caller, type Integration } from '../accounts'
+import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, hubToolName, listAccountInfos, listIntegrations, mayUse, upstreamAccount, usedAs, type Caller, type Integration } from '../accounts'
 import { handleOAuthCallback } from '../connectors/oauth'
 import * as upstream from '../connectors/upstream'
 import * as db from '../db'
@@ -17,7 +17,6 @@ import type { AccountInfo } from '@shared/types'
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 // How long a tools/list request waits for a registry app that is still starting.
 const UPSTREAM_LIST_WAIT_MS = 8_000
-const MAX_TOOL_NAME = 64
 
 const INSTRUCTIONS = `Personal MCP Hub exposes the user's connected apps and accounts through one server.
 Every tool takes an optional "account" argument (named "hub_account" where the tool already has an "account" field):
@@ -79,7 +78,7 @@ function resolveAccount(accounts: AccountInfo[], requested: unknown, appName: st
   if (blocked) {
     const who = caller === 'agent' ? 'the email agent' : 'Claude'
     throw new Error(
-      `The ${appName} account "${blocked.alias}" is ${ACCESS_LABELS[accessOf(blocked, caller)]} for ${who}, so this ${readTool ? 'read' : 'write'} tool cannot use it. The user can change that in Personal MCP Hub.`
+      `${who[0].toUpperCase()}${who.slice(1)} cannot use this ${readTool ? 'read' : 'write'} tool on the ${appName} account "${blocked.alias}": its access is ${ACCESS_LABELS[accessOf(blocked, caller)]}, or the tool is switched off for that account. The user can change that in Personal MCP Hub.`
     )
   }
   throw new Error(`No ${appName} account "${requested}". Connected: ${describeAccounts(accounts, caller)}.`)
@@ -104,18 +103,12 @@ function accountProperty(accounts: AccountInfo[]): object {
   }
 }
 
-/** Prefixes upstream tool names with the app id unless they already start with it. */
-function hubToolName(integrationId: string, name: string): string {
-  const prefix = integrationId.replace(/-/g, '_')
-  const full = name.toLowerCase().replace(/-/g, '_').startsWith(prefix) ? name : `${prefix}_${name}`
-  return full.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_TOOL_NAME)
-}
 
 function nativeTools(integration: Extract<Integration, { kind: 'native' }>, all: AccountInfo[], caller: Caller): HubTool[] {
   const { service } = integration
   return service.tools.flatMap((tool) => {
     // Only accounts the caller may use this tool on; a tool no account allows is left out.
-    const accounts = all.filter((a) => mayUse(a, caller, tool.readOnly))
+    const accounts = all.filter((a) => mayUse(a, caller, tool.readOnly, tool.name))
     if (accounts.length === 0) return []
     const schema = z.object(tool.input)
     const jsonSchema = z.toJSONSchema(schema, { io: 'input' }) as Tool['inputSchema'] & { $schema?: string }
@@ -158,7 +151,8 @@ async function connectorTools(integration: Extract<Integration, { kind: 'connect
   return [...merged.values()].flatMap(({ tool, targets: offered }) => {
     // Tools that do not say they only read count as writing.
     const readTool = tool.annotations?.readOnlyHint === true
-    const available = offered.filter((t) => mayUse(t.account, caller, readTool))
+    const name = hubToolName(integration.id, tool.name)
+    const available = offered.filter((t) => mayUse(t.account, caller, readTool, name))
     if (available.length === 0) return []
     const available_accounts = available.map((t) => t.account)
     const properties = tool.inputSchema.properties ?? {}
@@ -166,7 +160,7 @@ async function connectorTools(integration: Extract<Integration, { kind: 'connect
     return {
       tool: {
         ...tool,
-        name: hubToolName(integration.id, tool.name),
+        name,
         title: `${integration.name}: ${tool.title ?? tool.annotations?.title ?? tool.name}`,
         description: `${tool.description ?? ''}\n\nConnected ${integration.name} accounts: ${describeAccounts(available_accounts, caller)}.`.trim(),
         inputSchema: { ...tool.inputSchema, properties: { [accountKey]: accountProperty(available_accounts), ...properties } }

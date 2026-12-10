@@ -108,6 +108,10 @@ function registerIpc(): void {
   ipcMain.handle('update-account-settings', (_e, id: string, changes: Parameters<typeof accounts.updateAccountSettings>[1]) =>
     accounts.updateAccountSettings(id, changes)
   )
+  ipcMain.handle('list-account-tools', async (_e, id: string) => {
+    const integrationId = db.getAccount(id)?.integrationId ?? ''
+    return (await accounts.listAccountTools(id)).map((t) => ({ ...t, agentUse: mailAgent.agentToolUse(integrationId, t.name) }))
+  })
   ipcMain.handle('resolve-setting-item', (_e, id: string, key: string, linkOrId: string) => accounts.resolveSettingItem(id, key, String(linkOrId ?? '')))
   ipcMain.handle('setting-options', (_e, id: string, key: string, parentId?: string) => accounts.settingOptions(id, key, parentId))
   ipcMain.handle('cancel-authorization', () => accounts.cancelAuthorization())
