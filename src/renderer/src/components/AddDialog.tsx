@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { AddTarget, CatalogEntry, HubState, IntegrationInfo, Placement, SetupInfo } from '@shared/types'
 import { errorMessage } from '../util'
 import { AppIcon } from './AppIcon'
-import { CategoryChecks } from './CategoryChecks'
+import { CategoryPicker } from './CategoryPicker'
 
 interface Props {
   state: HubState
@@ -251,8 +251,8 @@ export function AddDialog({ state, integration, placement, onClose }: Props) {
               )
             )}
             <div className="field">
-              <span className="field-label">What is it?</span>
-              <CategoryChecks categories={state.categories} value={categoryIds} onChange={setCategoryIds} />
+              <span className="field-label">Used as</span>
+              <CategoryPicker categories={state.categories} value={categoryIds} onChange={setCategoryIds} />
             </div>
             <p className="muted">
               {setup.auth === 'oauth' && setup.provider && ' Your browser opens to sign in.'}

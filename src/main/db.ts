@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { AccountInfo, AccountSettings, AgentStep, CategoryInfo, EntityInfo, MailChatMessage, MailRun } from '@shared/types'
+import type { Access, AccountInfo, AccountSettings, AgentStep, CategoryInfo, EntityInfo, MailChatMessage, MailRun } from '@shared/types'
 
 // Non-secret metadata only. Credentials are stored in the Keychain, keyed by account id.
 let db: DatabaseSync
@@ -81,15 +81,21 @@ export function openDatabase(dir: string): void {
   // Since 0.6 every account has settings (notes for Claude, read-only, app-specific values).
   const accountColumns = (db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map((c) => c.name)
   if (!accountColumns.includes('settings')) db.exec("ALTER TABLE accounts ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'")
+  migrateFixedCategories()
+  migrateAccess()
 }
 
 // --- Entities and categories ---------------------------------------------------
 
-export const BUILTIN_CATEGORIES: { id: string; name: string }[] = [
-  { id: 'todo', name: 'To-Do List' },
-  { id: 'project-management', name: 'Project Management' },
-  { id: 'data-storage', name: 'Data Storage' }
+/** The only categories there are. Each is explained to Claude, so it knows what every integration is for. */
+export const CATEGORIES: CategoryInfo[] = [
+  { id: 'todo', name: 'To-Do List', description: "where the user's tasks and to-dos live: look here for open tasks and add new ones here" },
+  { id: 'project-management', name: 'Project Management', description: 'projects, plans, notes and documentation: look things up and record project work here' },
+  { id: 'data-storage', name: 'Data Storage', description: "where the user's files and documents are kept: search and read them here, and save new files here" },
+  { id: 'calendar', name: 'Calendar', description: 'appointments, meetings and deadlines: check availability and add events here' },
+  { id: 'ai-tool', name: 'AI Tool', description: 'a tool for your own work: use it freely to compute, draft or keep working data while doing a task' }
 ]
+const BUILTIN_CATEGORIES = CATEGORIES.slice(0, 3)
 
 /** Where existing accounts of an app are filed when entities are introduced. */
 const DEFAULT_CATEGORY: Record<string, string> = {
@@ -165,11 +171,63 @@ export function listEntities(): EntityInfo[] {
   return db.prepare('SELECT id, name FROM entities ORDER BY name COLLATE NOCASE').all() as unknown as EntityInfo[]
 }
 
-export function listCategories(): CategoryInfo[] {
-  return (db.prepare('SELECT id, name, builtin FROM categories ORDER BY builtin DESC, created_at').all() as Record<string, unknown>[]).map(
-    (r) => ({ id: r.id as string, name: r.name as string, builtin: r.builtin === 1 })
-  )
+/**
+ * Since 0.8 the categories are fixed. Custom ones named like a fixed one ("Calendar", "Tool") become
+ * that one; other custom categories are removed from their accounts.
+ */
+function migrateFixedCategories(): void {
+  if (db.prepare("SELECT value FROM settings WHERE key = 'fixed_categories'").get()) return
+  const fixed = new Set(CATEGORIES.map((c) => c.id))
+  const custom = (db.prepare('SELECT id, name FROM categories').all() as { id: string; name: string }[]).filter((c) => !fixed.has(c.id))
+  db.exec('BEGIN')
+  try {
+    for (const c of custom) {
+      const target = /calendar|kalender/i.test(c.name) ? 'calendar' : /tool|\bai\b|\bki\b/i.test(c.name) ? 'ai-tool' : null
+      if (target) db.prepare('INSERT OR IGNORE INTO account_categories (account_id, category_id) SELECT account_id, ? FROM account_categories WHERE category_id = ?').run(target, c.id)
+      db.prepare('DELETE FROM account_categories WHERE category_id = ?').run(c.id)
+      db.prepare('DELETE FROM categories WHERE id = ?').run(c.id)
+    }
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('fixed_categories', '1')").run()
+    db.exec('COMMIT')
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
+  }
 }
+
+/**
+ * Since 0.8 each account says what Claude and the email agent may do with it. Read-only accounts
+ * stay read-only for Claude; the email agent keeps the apps it was allowed to use.
+ */
+function migrateAccess(): void {
+  if (db.prepare("SELECT value FROM settings WHERE key = 'access_modes'").get()) return
+  let agentApps: string[] = ['google-tasks']
+  try {
+    agentApps = JSON.parse(getSetting('mail_destinations') ?? '["google-tasks"]') as string[]
+  } catch {
+    // Unreadable: keep the default.
+  }
+  const rows = db.prepare('SELECT id, integration_id, settings FROM accounts').all() as { id: string; integration_id: string; settings: string }[]
+  for (const row of rows) {
+    let raw: Record<string, unknown> = {}
+    try {
+      raw = JSON.parse(row.settings || '{}') as Record<string, unknown>
+    } catch {
+      // Unreadable settings count as none.
+    }
+    const claudeAccess: Access = raw.readOnly === true ? 'read' : 'both'
+    const next = { ...raw, claudeAccess, agentAccess: agentApps.includes(row.integration_id) ? claudeAccess : 'none' }
+    delete (next as { readOnly?: unknown }).readOnly
+    db.prepare('UPDATE accounts SET settings = ? WHERE id = ?').run(JSON.stringify(next), row.id)
+  }
+  db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('access_modes', '1')").run()
+}
+
+export function listCategories(): CategoryInfo[] {
+  return CATEGORIES
+}
+
+export const categoryName = (id: string): string | undefined => CATEGORIES.find((c) => c.id === id)?.name
 
 const cleanName = (name: string, what: string): string => {
   const clean = name.trim().replace(/\s+/g, ' ')
@@ -178,7 +236,7 @@ const cleanName = (name: string, what: string): string => {
   return clean
 }
 
-const nameTaken = (table: 'entities' | 'categories', name: string, exceptId = ''): boolean =>
+const nameTaken = (table: 'entities', name: string, exceptId = ''): boolean =>
   db.prepare(`SELECT id FROM ${table} WHERE name = ? COLLATE NOCASE AND id != ?`).get(name, exceptId) !== undefined
 
 export function createEntity(name: string): EntityInfo {
@@ -219,33 +277,10 @@ export function deleteEntity(id: string): void {
   db.prepare('DELETE FROM entities WHERE id = ?').run(id)
 }
 
-export function createCategory(name: string): CategoryInfo {
-  const clean = cleanName(name, 'category')
-  if (nameTaken('categories', clean)) throw new Error(`There is already a category called "${clean}".`)
-  const category = { id: randomUUID(), name: clean, builtin: false }
-  db.prepare('INSERT INTO categories (id, name, builtin, created_at) VALUES (?, ?, 0, ?)').run(category.id, clean, Date.now())
-  return category
-}
-
-export function renameCategory(id: string, name: string): void {
-  const clean = cleanName(name, 'category')
-  if (nameTaken('categories', clean, id)) throw new Error(`There is already a category called "${clean}".`)
-  if (db.prepare('SELECT builtin FROM categories WHERE id = ? AND builtin = 1').get(id)) throw new Error('Built-in categories keep their name.')
-  db.prepare('UPDATE categories SET name = ? WHERE id = ?').run(clean, id)
-}
-
-export function deleteCategory(id: string): void {
-  if (db.prepare('SELECT builtin FROM categories WHERE id = ? AND builtin = 1').get(id)) throw new Error('Built-in categories cannot be deleted.')
-  if (db.prepare('SELECT account_id FROM account_categories WHERE category_id = ?').get(id)) {
-    throw new Error('Untick this category on its integrations first.')
-  }
-  db.prepare('DELETE FROM categories WHERE id = ?').run(id)
-}
-
 export function placeAccount(accountId: string, entityId: string, categoryIds: string[]): void {
   if (!db.prepare('SELECT id FROM entities WHERE id = ?').get(entityId)) throw new Error('Unknown entity.')
   const ids = [...new Set(categoryIds)]
-  for (const id of ids) if (!db.prepare('SELECT id FROM categories WHERE id = ?').get(id)) throw new Error('Unknown category.')
+  for (const id of ids) if (!categoryName(id)) throw new Error('Unknown category.')
   db.exec('BEGIN')
   try {
     db.prepare('UPDATE accounts SET entity_id = ? WHERE id = ?').run(entityId, accountId)
@@ -277,6 +312,8 @@ interface AccountRow {
   settings?: string
 }
 
+export const isAccess = (value: unknown): value is Access => value === 'none' || value === 'read' || value === 'write' || value === 'both'
+
 export function parseSettings(value: unknown): AccountSettings {
   let raw: Partial<AccountSettings> = {}
   try {
@@ -284,7 +321,8 @@ export function parseSettings(value: unknown): AccountSettings {
   } catch {
     // Unreadable settings count as none.
   }
-  return { notes: raw.notes ?? '', readOnly: raw.readOnly === true, values: raw.values ?? {} }
+  const claudeAccess = isAccess(raw.claudeAccess) ? raw.claudeAccess : (raw as { readOnly?: boolean }).readOnly === true ? 'read' : 'both'
+  return { notes: raw.notes ?? '', claudeAccess, agentAccess: isAccess(raw.agentAccess) ? raw.agentAccess : 'none', values: raw.values ?? {} }
 }
 
 export function setAccountSettings(id: string, settings: AccountSettings): void {
@@ -294,7 +332,7 @@ export function setAccountSettings(id: string, settings: AccountSettings): void 
 const categoriesOf = (accountId: string): string[] =>
   (db.prepare('SELECT category_id FROM account_categories WHERE account_id = ? ORDER BY rowid').all(accountId) as { category_id: string }[]).map(
     (r) => r.category_id
-  )
+  ).filter((id) => categoryName(id))
 
 function toAccount(row: AccountRow): AccountInfo {
   return {

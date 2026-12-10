@@ -104,9 +104,6 @@ function registerIpc(): void {
   ipcMain.handle('create-entity', (_e, name: string) => changed(() => db.createEntity(String(name ?? ''))))
   ipcMain.handle('rename-entity', (_e, id: string, name: string) => changed(() => db.renameEntity(id, String(name ?? ''))))
   ipcMain.handle('delete-entity', (_e, id: string) => changed(() => db.deleteEntity(id)))
-  ipcMain.handle('create-category', (_e, name: string) => changed(() => db.createCategory(String(name ?? ''))))
-  ipcMain.handle('rename-category', (_e, id: string, name: string) => changed(() => db.renameCategory(id, String(name ?? ''))))
-  ipcMain.handle('delete-category', (_e, id: string) => changed(() => db.deleteCategory(id)))
   ipcMain.handle('move-account', (_e, id: string, placement: Placement) => accounts.moveAccount(id, placement))
   ipcMain.handle('update-account-settings', (_e, id: string, changes: Parameters<typeof accounts.updateAccountSettings>[1]) =>
     accounts.updateAccountSettings(id, changes)

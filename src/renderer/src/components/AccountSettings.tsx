@@ -233,19 +233,6 @@ export function AccountSettingsPanel({ account, defs, onClose }: { account: Acco
 
       <div className="setting">
         <div className="setting-head">
-          <span className="setting-label">Read-only</span>
-          <span className="muted setting-help">Claude can look things up but not create, change or delete anything here.</span>
-        </div>
-        <div className="setting-control">
-          <label className="switch">
-            <input type="checkbox" checked={account.settings.readOnly} onChange={(e) => quiet(save({ readOnly: e.target.checked }))} />
-            <span>{account.settings.readOnly ? 'On' : 'Off'}</span>
-          </label>
-        </div>
-      </div>
-
-      <div className="setting">
-        <div className="setting-head">
           <span className="setting-label">Notes for Claude</span>
           <span className="muted setting-help">Told to Claude with this account, e.g. what it is for or how to name things.</span>
         </div>

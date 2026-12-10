@@ -129,6 +129,7 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
 
   const toggleDestination = (id: string) => act('update', () => toggleMailDestination(agent, id))
   const abilities = agent.destinations.filter((d) => d.local)
+  const apps = agent.destinations.filter((d) => !d.local && d.selected)
 
   return (
     <section className="mail">
@@ -190,6 +191,12 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
                 <span>{d.name}</span>
               </label>
             ))}
+          </dd>
+
+          <dt>Apps</dt>
+          <dd>
+            <span className={apps.length ? '' : 'muted'}>{apps.length ? apps.map((d) => d.name).join(', ') : 'None yet'}</span>
+            <span className="muted small-print">Set per account under “Email agent” on each integration: no access, read, write or both.</span>
           </dd>
 
           <dt>Files folder</dt>

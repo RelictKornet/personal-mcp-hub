@@ -4,7 +4,7 @@ import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { accountNotes, listAccountInfos } from '../accounts'
+import { accountNotes, categoryGlossary, listAccountInfos } from '../accounts'
 import { findClaudeCli, SERVER_NAME } from '../claude'
 import * as db from '../db'
 import { loginShellPath } from '../executables'
@@ -146,10 +146,13 @@ function settings() {
   }
 }
 
-/** Selected destinations that have at least one connected account. */
+/**
+ * What the agent may use: the local abilities that are ticked, and every app with at least one
+ * account the agent has access to (set per account in its integration).
+ */
 function activeDestinations(selected: string[]) {
-  return DESTINATIONS.filter((d) => selected.includes(d.id))
-    .map((d) => ({ ...d, accounts: d.local ? [] : listAccountInfos(d.id) }))
+  return DESTINATIONS.filter((d) => !d.local || selected.includes(d.id))
+    .map((d) => ({ ...d, accounts: d.local ? [] : listAccountInfos(d.id).filter((a) => a.settings.agentAccess !== 'none') }))
     .filter((d) => d.local || d.accounts.length > 0)
 }
 
@@ -171,7 +174,7 @@ export async function mailAgentStatus(): Promise<MailAgentStatus> {
       name: d.name,
       local: Boolean(d.local),
       connected: Boolean(d.local) || listAccountInfos(d.id).length > 0,
-      selected: s.destinations.includes(d.id)
+      selected: d.local ? s.destinations.includes(d.id) : listAccountInfos(d.id).some((a) => a.settings.agentAccess !== 'none')
     })),
     filesFolder: filesFolder(),
     scriptInstalled: await exists(join(SCRIPT_DIR, SCRIPT_NAME)),
@@ -192,7 +195,8 @@ export function updateMailAgent(changes: MailAgentChanges): void {
   db.setSetting('mail_enabled', next.enabled ? '1' : '0')
   db.setSetting('mail_prompt', next.prompt)
   db.setSetting('mail_model', next.model)
-  db.setSetting('mail_destinations', JSON.stringify(next.destinations.filter((id) => DESTINATIONS.some((d) => d.id === id))))
+  // Only local abilities are kept here; apps are allowed per account.
+  db.setSetting('mail_destinations', JSON.stringify(next.destinations.filter((id) => DESTINATIONS.some((d) => d.id === id && d.local))))
   hubEvents.emit('changed')
 }
 
@@ -346,7 +350,7 @@ async function processEmail(email: string): Promise<void> {
     if (destinations.length === 0) throw new Error('Nothing selected that the agent can use.')
     const result = await runClaude({
       tools: ['list_accounts', ...destinations.flatMap((d) => d.tools)],
-      systemPrompt: `${RULES}\nWhat you can use: ${describe(destinations)}.`,
+      systemPrompt: `${RULES}\nWhat you can use: ${describe(destinations)}.\nUse every account for what it is used as. ${categoryGlossary()}.`,
       input: `${s.prompt.trim()}\n\n<email>\n${text}\n</email>`,
       onSteps: (steps) => {
         db.updateMailRunDetails(id, { steps })
@@ -375,7 +379,7 @@ const describe = (destinations: Destination[]): string =>
           : `${d.name} (accounts: ${d.accounts
               .map((a) => {
                 const entity = db.entityName(a.entityId)
-                const notes = accountNotes(a)
+                const notes = accountNotes(a, 'agent')
                 return `"${a.alias}" ${a.identity}${entity && entity !== a.alias ? ` [entity ${entity}]` : ''}${notes.length ? ` (${notes.join('; ')})` : ''}`
               })
               .join(', ')})`
@@ -392,7 +396,7 @@ export function mailRunDetail(id: number): MailRunDetail | null {
 /**
  * Continues the conversation of a processed email. It resumes the Claude Code session of the
  * run, so the agent sees the email and everything it did; older runs get that as text instead.
- * In the chat the agent may use every connected app, including editing and deleting.
+ * In the chat the agent may also edit and delete, within the access each account gives the email agent.
  */
 export async function sendMailChat(runId: number, message: string): Promise<void> {
   const text = message.trim()
@@ -405,11 +409,11 @@ export async function sendMailChat(runId: number, message: string): Promise<void
   const replyId = db.insertMailChat(runId, 'assistant', '', 'running')
   hubEvents.emit('changed')
   try {
-    // Every connected app, whatever the email agent itself is allowed to use.
+    // Every local ability, and the apps the agent has access to; the user is there to steer.
     const destinations = activeDestinations(DESTINATIONS.map((d) => d.id))
     const options = {
       tools: ['list_accounts', ...destinations.flatMap((d) => [...d.tools, ...(d.chatTools ?? [])])],
-      systemPrompt: `${CHAT_RULES}\nWhat you can use: ${describe(destinations)}.`,
+      systemPrompt: `${CHAT_RULES}\nWhat you can use: ${describe(destinations)}.\nUse every account for what it is used as. ${categoryGlossary()}.`,
       onSteps: (steps: AgentStep[]) => {
         db.updateMailChat(replyId, { steps })
         hubEvents.emit('changed')
@@ -481,7 +485,8 @@ async function runClaude(options: {
   if (!cli) throw new Error('Claude Code CLI not found.')
   const s = settings()
   // Only the hub, limited to these tools. Kept in a private file because it holds the token.
-  const headers = { Authorization: `Bearer ${hub.token}`, 'X-Hub-Tools': options.tools.join(',') }
+  // X-Hub-Caller makes the hub apply each account's email agent access instead of Claude's.
+  const headers = { Authorization: `Bearer ${hub.token}`, 'X-Hub-Tools': options.tools.join(','), 'X-Hub-Caller': 'mail-agent' }
   const configFile = join(workDir, `mcp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`)
   await writeFile(configFile, JSON.stringify({ mcpServers: { [SERVER_NAME]: { type: 'http', url: hub.url, headers } } }), { mode: 0o600 })
   const args = [

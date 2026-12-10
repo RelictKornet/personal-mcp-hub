@@ -5,7 +5,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
-import { accountNotes, apiClient, listAccountInfos, listIntegrations, upstreamAccount, type Integration } from '../accounts'
+import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, listAccountInfos, listIntegrations, mayUse, upstreamAccount, usedAs, type Caller, type Integration } from '../accounts'
 import { handleOAuthCallback } from '../connectors/oauth'
 import * as upstream from '../connectors/upstream'
 import * as db from '../db'
@@ -24,6 +24,27 @@ Every tool takes an optional "account" argument (named "hub_account" where the t
 an account name such as "Personal" or "Business", or the account's email. It can be omitted when only one account
 is connected for that app. Call list_accounts to see what is connected.`
 
+/**
+ * The instructions plus what every account is used as, so Claude picks the right one:
+ * tasks go to the To-Do List, files are looked for in Data Storage, and so on.
+ */
+function instructions(caller: Caller): string {
+  const names = new Map(listIntegrations().map((i) => [i.id, i.name]))
+  const lines = listAccountInfos()
+    .filter((a) => accessOf(a, caller) !== 'none')
+    .map((a) => {
+      const role = usedAs(a)
+      const access = accessOf(a, caller)
+      return `- ${names.get(a.integrationId) ?? a.integrationId} "${a.alias}" (${a.identity}): ${role ? `used as ${role}` : 'no role set'}${access === 'both' ? '' : `; ${ACCESS_LABELS[access]}`}`
+    })
+  if (lines.length === 0) return INSTRUCTIONS
+  return `${INSTRUCTIONS}
+
+What each category means: ${categoryGlossary()}.
+Use every account for what it is used as. Connected accounts:
+${lines.join('\n')}`
+}
+
 /** Emits `request` with `{ clientName?: string }` for every authenticated MCP request. */
 export const mcpEvents = new EventEmitter()
 
@@ -32,33 +53,36 @@ interface HubTool {
   call(args: Record<string, unknown>): Promise<CallToolResult>
 }
 
-const describeAccounts = (accounts: AccountInfo[]): string =>
+const describeAccounts = (accounts: AccountInfo[], caller: Caller): string =>
   accounts
     .map((a) => {
-      const notes = accountNotes(a)
+      const notes = accountNotes(a, caller)
       return `"${a.alias}" (${a.identity}${notes.length ? `; ${notes.join('; ')}` : ''})`
     })
     .join(', ')
 
-/** Read-only accounts refuse tools that change something. */
-function checkWrite(account: AccountInfo, readOnly: boolean, appName: string): void {
-  if (!readOnly && account.settings.readOnly) {
-    throw new Error(`The ${appName} account "${account.alias}" is read-only. The user can change that in Personal MCP Hub.`)
-  }
-}
-
-function resolveAccount(accounts: AccountInfo[], requested: unknown, appName: string): AccountInfo {
+/**
+ * Finds the requested account among those this tool may use. `all` are every account of the app,
+ * so asking for one the caller has no access to says so instead of "not found".
+ */
+function resolveAccount(accounts: AccountInfo[], requested: unknown, appName: string, caller: Caller, all: AccountInfo[] = accounts, readTool = true): AccountInfo {
   if (requested === undefined || requested === '') {
     if (accounts.length === 1) return accounts[0]
-    throw new Error(`Several ${appName} accounts are connected. Pass the account: one of ${describeAccounts(accounts)}.`)
+    throw new Error(`Several ${appName} accounts are connected. Pass the account: one of ${describeAccounts(accounts, caller)}.`)
   }
   const needle = String(requested).trim().toLowerCase()
-  const match =
-    accounts.find((a) => a.alias.toLowerCase() === needle) ??
-    accounts.find((a) => a.identity.toLowerCase() === needle) ??
-    accounts.find((a) => a.id === requested)
-  if (!match) throw new Error(`No ${appName} account "${requested}". Connected: ${describeAccounts(accounts)}.`)
-  return match
+  const find = (list: AccountInfo[]): AccountInfo | undefined =>
+    list.find((a) => a.alias.toLowerCase() === needle) ?? list.find((a) => a.identity.toLowerCase() === needle) ?? list.find((a) => a.id === requested)
+  const match = find(accounts)
+  if (match) return match
+  const blocked = find(all)
+  if (blocked) {
+    const who = caller === 'agent' ? 'the email agent' : 'Claude'
+    throw new Error(
+      `The ${appName} account "${blocked.alias}" is ${ACCESS_LABELS[accessOf(blocked, caller)]} for ${who}, so this ${readTool ? 'read' : 'write'} tool cannot use it. The user can change that in Personal MCP Hub.`
+    )
+  }
+  throw new Error(`No ${appName} account "${requested}". Connected: ${describeAccounts(accounts, caller)}.`)
 }
 
 const textResult = (value: unknown): CallToolResult => ({
@@ -87,9 +111,12 @@ function hubToolName(integrationId: string, name: string): string {
   return full.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_TOOL_NAME)
 }
 
-function nativeTools(integration: Extract<Integration, { kind: 'native' }>, accounts: AccountInfo[]): HubTool[] {
+function nativeTools(integration: Extract<Integration, { kind: 'native' }>, all: AccountInfo[], caller: Caller): HubTool[] {
   const { service } = integration
-  return service.tools.map((tool) => {
+  return service.tools.flatMap((tool) => {
+    // Only accounts the caller may use this tool on; a tool no account allows is left out.
+    const accounts = all.filter((a) => mayUse(a, caller, tool.readOnly))
+    if (accounts.length === 0) return []
     const schema = z.object(tool.input)
     const jsonSchema = z.toJSONSchema(schema, { io: 'input' }) as Tool['inputSchema'] & { $schema?: string }
     delete jsonSchema.$schema
@@ -98,13 +125,12 @@ function nativeTools(integration: Extract<Integration, { kind: 'native' }>, acco
       tool: {
         name: tool.name,
         title: `${service.name}: ${tool.title}`,
-        description: `${tool.description}\n\nConnected ${service.name} accounts: ${describeAccounts(accounts)}.`,
+        description: `${tool.description}\n\nConnected ${service.name} accounts: ${describeAccounts(accounts, caller)}.`,
         inputSchema: jsonSchema,
         annotations: { readOnlyHint: tool.readOnly, openWorldHint: true }
       },
       async call({ account: requested, ...args }) {
-        const account = resolveAccount(accounts, requested, service.name)
-        checkWrite(account, tool.readOnly, service.name)
+        const account = resolveAccount(accounts, requested, service.name, caller, all, tool.readOnly)
         const parsed = schema.safeParse(args)
         if (!parsed.success) throw new Error(`Invalid arguments: ${z.prettifyError(parsed.error)}`)
         return textResult(await tool.run(parsed.data as never, apiClient(account, service)))
@@ -113,7 +139,9 @@ function nativeTools(integration: Extract<Integration, { kind: 'native' }>, acco
   })
 }
 
-async function connectorTools(integration: Extract<Integration, { kind: 'connector' }>, accounts: AccountInfo[]): Promise<HubTool[]> {
+async function connectorTools(integration: Extract<Integration, { kind: 'connector' }>, all: AccountInfo[], caller: Caller): Promise<HubTool[]> {
+  // Accounts the caller has no access to are not even started.
+  const accounts = all.filter((a) => accessOf(a, caller) !== 'none')
   const targets = accounts.map((account) => ({ account, upstream: upstreamAccount(account, integration) }))
   const lists = await Promise.all(targets.map((t) => upstream.toolsFor(t.upstream, UPSTREAM_LIST_WAIT_MS)))
 
@@ -127,7 +155,11 @@ async function connectorTools(integration: Extract<Integration, { kind: 'connect
     }
   })
 
-  return [...merged.values()].map(({ tool, targets: available }) => {
+  return [...merged.values()].flatMap(({ tool, targets: offered }) => {
+    // Tools that do not say they only read count as writing.
+    const readTool = tool.annotations?.readOnlyHint === true
+    const available = offered.filter((t) => mayUse(t.account, caller, readTool))
+    if (available.length === 0) return []
     const available_accounts = available.map((t) => t.account)
     const properties = tool.inputSchema.properties ?? {}
     const accountKey = 'account' in properties ? 'hub_account' : 'account'
@@ -136,13 +168,12 @@ async function connectorTools(integration: Extract<Integration, { kind: 'connect
         ...tool,
         name: hubToolName(integration.id, tool.name),
         title: `${integration.name}: ${tool.title ?? tool.annotations?.title ?? tool.name}`,
-        description: `${tool.description ?? ''}\n\nConnected ${integration.name} accounts: ${describeAccounts(available_accounts)}.`.trim(),
+        description: `${tool.description ?? ''}\n\nConnected ${integration.name} accounts: ${describeAccounts(available_accounts, caller)}.`.trim(),
         inputSchema: { ...tool.inputSchema, properties: { [accountKey]: accountProperty(available_accounts), ...properties } }
       },
       async call(args) {
         const { [accountKey]: requested, ...rest } = args
-        const account = resolveAccount(available_accounts, requested, integration.name)
-        checkWrite(account, tool.annotations?.readOnlyHint === true, integration.name)
+        const account = resolveAccount(available_accounts, requested, integration.name, caller, all, readTool)
         const target = available.find((t) => t.account.id === account.id)!
         return upstream.callTool(target.upstream, tool.name, rest)
       }
@@ -246,13 +277,13 @@ function mailFileTools(): HubTool[] {
 }
 
 /** Every tool the hub currently exposes, reflecting the accounts connected right now. */
-async function collectTools(): Promise<HubTool[]> {
+async function collectTools(caller: Caller): Promise<HubTool[]> {
   const integrations = listIntegrations()
   const listAccounts: HubTool = {
     tool: {
       name: 'list_accounts',
       title: 'List connected accounts',
-      description: 'List every connected account with its app, account name, identity (email, company or server), and the entity (company, project or part of life) and categories (what it is used as, e.g. To-Do List) it belongs to.',
+      description: `List every connected account you may use with its app, account name, identity (email, company or server), the entity (company, project or part of life) it belongs to, what it is used as and your access. Use each account for what it is used as. ${categoryGlossary()}.`,
       inputSchema: { type: 'object', properties: {} },
       annotations: { readOnlyHint: true }
     },
@@ -261,15 +292,18 @@ async function collectTools(): Promise<HubTool[]> {
       const entities = new Map(db.listEntities().map((e) => [e.id, e.name]))
       const categories = new Map(db.listCategories().map((c) => [c.id, c.name]))
       return textResult(
-        listAccountInfos().map((a) => ({
-          app: names.get(a.integrationId) ?? a.integrationId,
-          account: a.alias,
-          identity: a.identity,
-          ...(a.entityId && entities.has(a.entityId) ? { entity: entities.get(a.entityId) } : {}),
-          ...(accountNotes(a).length ? { settings: accountNotes(a) } : {}),
-          ...(a.categoryIds.length ? { categories: a.categoryIds.map((id) => categories.get(id)).filter(Boolean) } : {}),
-          ...(a.error ? { error: a.error } : {})
-        }))
+        listAccountInfos()
+          .filter((a) => accessOf(a, caller) !== 'none')
+          .map((a) => ({
+            app: names.get(a.integrationId) ?? a.integrationId,
+            account: a.alias,
+            identity: a.identity,
+            ...(a.entityId && entities.has(a.entityId) ? { entity: entities.get(a.entityId) } : {}),
+            used_as: a.categoryIds.map((id) => categories.get(id)).filter(Boolean),
+            access: ACCESS_LABELS[accessOf(a, caller)],
+            ...(accountNotes(a).length ? { settings: accountNotes(a) } : {}),
+            ...(a.error ? { error: a.error } : {})
+          }))
       )
     }
   }
@@ -278,7 +312,7 @@ async function collectTools(): Promise<HubTool[]> {
     integrations.map(async (integration) => {
       const accounts = listAccountInfos(integration.id)
       if (accounts.length === 0) return []
-      return integration.kind === 'native' ? nativeTools(integration, accounts) : connectorTools(integration, accounts)
+      return integration.kind === 'native' ? nativeTools(integration, accounts, caller) : connectorTools(integration, accounts, caller)
     })
   )
 
@@ -288,15 +322,18 @@ async function collectTools(): Promise<HubTool[]> {
   return [...tools.values()]
 }
 
-/** `only`: tool names the client asked to be limited to (X-Hub-Tools header), all tools otherwise. */
-function buildMcpServer(only?: Set<string>): Server {
+/**
+ * `only`: tool names the client asked to be limited to (X-Hub-Tools header), all tools otherwise.
+ * `caller`: whose access settings apply (X-Hub-Caller header "mail-agent" for the email agent).
+ */
+function buildMcpServer(caller: Caller, only?: Set<string>): Server {
   const server = new Server(
-    { name: 'personal-mcp-hub', version: '0.2.0' },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS }
+    { name: 'personal-mcp-hub', version: '0.3.0' },
+    { capabilities: { tools: {} }, instructions: instructions(caller) }
   )
   let tools: Promise<HubTool[]> | null = null
   const getTools = (): Promise<HubTool[]> =>
-    (tools ??= collectTools().then((all) => (only ? all.filter((t) => only.has(t.tool.name)) : all)))
+    (tools ??= collectTools(caller).then((all) => (only ? all.filter((t) => only.has(t.tool.name)) : all)))
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: (await getTools()).map((t) => t.tool) }))
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -377,7 +414,8 @@ export function startMcpServer(port: number, token: string): Promise<HttpServer>
       // The email agent sends the tools it may use, so it never sees the others.
       const header = req.headers['x-hub-tools']
       const only = typeof header === 'string' ? new Set(header.split(',').map((t) => t.trim())) : undefined
-      const server = buildMcpServer(only)
+      const caller: Caller = req.headers['x-hub-caller'] === 'mail-agent' ? 'agent' : 'claude'
+      const server = buildMcpServer(caller, only)
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
       res.on('close', () => {
         void transport.close()

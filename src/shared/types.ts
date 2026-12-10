@@ -50,12 +50,17 @@ export interface AccountInfo {
   error?: string
 }
 
+/** What an AI may do with an account: nothing, only read, only write, or both. */
+export type Access = 'none' | 'read' | 'write' | 'both'
+
 /** Per-account settings every integration has, plus app-specific values. */
 export interface AccountSettings {
   /** Told to Claude with the account, e.g. "Use for client work only". */
   notes: string
-  /** Claude may only use tools that read. */
-  readOnly: boolean
+  /** What Claude Code (in the terminal and other MCP clients) may do with this account. */
+  claudeAccess: Access
+  /** What the email agent may do with this account. */
+  agentAccess: Access
   /** App-specific settings by key (see SettingDef), each with "<key>Name" for display. */
   values: Record<string, string>
 }
@@ -89,11 +94,12 @@ export interface EntityInfo {
   name: string
 }
 
-/** What an integration is used for. Built-in ones exist always; custom ones are the user's. */
+/** What an integration is used as. The set is fixed, so Claude always knows what each one means. */
 export interface CategoryInfo {
   id: string
   name: string
-  builtin: boolean
+  /** What the category means, told to Claude. */
+  description: string
 }
 
 /** Where an account is filed: one entity, one or more categories. */
@@ -238,10 +244,6 @@ export interface HubApi {
   renameEntity(id: string, name: string): Promise<void>
   /** Only an entity without accounts can be deleted. */
   deleteEntity(id: string): Promise<void>
-  createCategory(name: string): Promise<CategoryInfo>
-  renameCategory(id: string, name: string): Promise<void>
-  /** Only a custom category without accounts can be deleted. */
-  deleteCategory(id: string): Promise<void>
   moveAccount(accountId: string, placement: Placement): Promise<void>
   updateAccountSettings(accountId: string, changes: Partial<Omit<AccountSettings, 'values'>> & { values?: Record<string, string> }): Promise<void>
   /** Choices for an app-specific setting; parentId opens a folder. */

@@ -3,12 +3,18 @@
 A small macOS app that connects your apps and accounts and exposes them to Claude Code through one local MCP server.
 
 - **Entities:** create one for each part of your life or work (e.g. *Work*, *University*, *Private*) and add its
-  integrations. Tick what each integration is for: *To-Do List*, *Project Management*, *Data Storage*, or your own
-  categories. Accounts are named after their entity, so Claude knows which list belongs to what.
+  integrations. Choose in a dropdown what each integration is used as: *To-Do List*, *Project Management*,
+  *Data Storage*, *Calendar* and/or *AI Tool*. The set is fixed and each category's meaning is told to Claude, together
+  with every account's role, in the server instructions, `list_accounts`, each tool's description and the email
+  agent's prompt. Accounts are named after their entity, so Claude knows which list belongs to what.
+- **Access per account:** for Claude (Claude Code in the terminal and other MCP clients) and, separately, for the
+  email agent: *No access*, *Read*, *Write* or *Read & write*. Tools are offered only for accounts that allow them:
+  read tools need read access, every other tool needs write access. The email agent identifies itself with the
+  `X-Hub-Caller: mail-agent` header.
 - **Integrations:** Google Calendar, Google Tasks, Google Sheets and Google Drive (Google sign-in), Notion (through
   Notion's official remote MCP server, browser sign-in, no setup) and local folders on your Mac. Several accounts per app.
 - **Limits per account:** one Drive folder or file, one spreadsheet or folder of spreadsheets, one local folder or file,
-  one task list or calendar; read-only mode; notes for Claude.
+  one task list or calendar; notes for Claude.
 - **Email agent:** turns new Apple Mail messages into tasks, events and saved files, with a searchable history and a
   chat about every processed email.
 

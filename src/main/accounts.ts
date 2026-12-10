@@ -10,7 +10,7 @@ import { SignInExpiredError } from './oauth/types'
 import { FEATURED_SERVERS, displayName, publisherOf, registryServer, sourceLabel, toCatalogEntry } from './connectors/registry'
 import { chooseSpec, setupForSpec, type ConnectorSpec } from './connectors/spec'
 import * as upstream from './connectors/upstream'
-import type { AccountInfo, AccountSettings, AddTarget, CatalogEntry, IntegrationInfo, Placement, SettingOption, SetupInfo } from '@shared/types'
+import type { Access, AccountInfo, AccountSettings, AddTarget, CatalogEntry, IntegrationInfo, Placement, SettingOption, SetupInfo } from '@shared/types'
 
 /** A built-in service with hand-written tools, or an MCP server installed from the registry. */
 export type Integration =
@@ -303,12 +303,16 @@ export function moveAccount(accountId: string, placement: Placement): void {
 
 type SettingsChanges = Partial<Omit<AccountSettings, 'values'>> & { values?: Record<string, string> }
 
-/** Saves notes, read-only and app-specific settings. A local folder setting also moves the account to that folder. */
+/** Saves notes, access for Claude and the email agent, and app-specific settings. A local folder setting also moves the account to that folder. */
 export async function updateAccountSettings(accountId: string, changes: SettingsChanges): Promise<void> {
   const { account, integration } = requireAccount(accountId)
   const next: AccountSettings = { ...account.settings, values: { ...account.settings.values } }
   if (changes.notes !== undefined) next.notes = String(changes.notes).slice(0, 1000)
-  if (changes.readOnly !== undefined) next.readOnly = Boolean(changes.readOnly)
+  for (const key of ['claudeAccess', 'agentAccess'] as const) {
+    if (changes[key] === undefined) continue
+    if (!db.isAccess(changes[key])) throw new Error('Access must be none, read, write or both.')
+    next[key] = changes[key]
+  }
   const defs = integration.kind === 'native' ? (integration.service.settings ?? []).map((s) => s.def) : []
   for (const [key, raw] of Object.entries(changes.values ?? {})) {
     const value = String(raw ?? '')
@@ -369,10 +373,35 @@ export async function resolveSettingItem(accountId: string, key: string, linkOrI
 }
 
 /** What Claude is told about an account besides its name: limits and the user's notes. */
-export function accountNotes(account: AccountInfo): string[] {
+/** Who is asking the hub: Claude Code in the terminal (and other MCP clients) or the email agent. */
+export type Caller = 'claude' | 'agent'
+
+export const accessOf = (account: AccountInfo, caller: Caller): Access =>
+  caller === 'agent' ? account.settings.agentAccess : account.settings.claudeAccess
+
+/** Whether the caller may use a tool on this account: read tools need read access, the others write access. */
+export function mayUse(account: AccountInfo, caller: Caller, readTool: boolean): boolean {
+  const access = accessOf(account, caller)
+  return access === 'both' || access === (readTool ? 'read' : 'write')
+}
+
+export const ACCESS_LABELS: Record<Access, string> = { none: 'no access', read: 'read only', write: 'write only (cannot read)', both: 'read and write' }
+
+/** What the account is used as, e.g. "To-Do List, Data Storage"; empty when nothing is ticked. */
+export function usedAs(account: AccountInfo): string {
+  return account.categoryIds.map((id) => db.categoryName(id)).filter(Boolean).join(', ')
+}
+
+/** The fixed categories with their meaning, for Claude's instructions. */
+export const categoryGlossary = (): string => db.CATEGORIES.map((c) => `${c.name}: ${c.description}`).join('. ')
+
+/** Notes about an account for Claude: its role, the caller's access when limited, its limits and the user's notes. */
+export function accountNotes(account: AccountInfo, caller?: Caller): string[] {
   const integration = getIntegration(account.integrationId)
   const notes: string[] = []
-  if (account.settings.readOnly) notes.push('read-only')
+  const role = usedAs(account)
+  if (caller && role) notes.push(`used as ${role}`)
+  if (caller && accessOf(account, caller) !== 'both') notes.push(ACCESS_LABELS[accessOf(account, caller)])
   if (integration?.kind === 'native') {
     for (const { def, note } of integration.service.settings ?? []) {
       const value = account.settings.values[def.key]

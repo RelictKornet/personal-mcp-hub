@@ -177,74 +177,27 @@ export function EntityPage({
           {entity && (
             <p className="muted">
               Add the apps {entity.name} uses: Google Calendar, Tasks, Sheets, Drive, Notion or a local folder. Then
-              tick what each one is.
+              choose what each one is used as.
             </p>
           )}
         </div>
       ) : (
         <>
-          <p className="muted small-print page-note">Tick what each integration is. It can be several at once.</p>
+          <p className="muted small-print page-note">
+            Choose what each integration is used as (several at once is fine) and what Claude and the email agent may do with it.
+          </p>
           <div className="cards">
             {integrations.map((integration) => (
               <IntegrationCard
                 key={integration.id}
                 integration={integration}
                 state={state}
-                mailAccess={state.mailAgent.destinations.find((d) => !d.local && d.id === integration.id)}
                 onAddAccount={entity ? () => onAdd(integration) : undefined}
               />
             ))}
           </div>
         </>
       )}
-
-      <CustomCategories state={state} />
     </>
-  )
-}
-
-/** Own categories next to the built-in ones; shared by all entities. */
-function CustomCategories({ state }: { state: HubState }) {
-  const [mode, setMode] = useState<'view' | 'new' | string>('view')
-  const custom = state.categories.filter((c) => !c.builtin)
-  return (
-    <details className="fold categories-fold" open={mode !== 'view' || undefined}>
-      <summary>Custom categories</summary>
-      <p className="muted small-print">
-        Besides To-Do List, Project Management and Data Storage. Custom categories are shared by all entities.
-      </p>
-      <ul className="category-list">
-        {custom.map((c) =>
-          mode === c.id ? (
-            <li key={c.id}>
-              <NameForm
-                initial={c.name}
-                placeholder="Category name"
-                submitLabel="Save"
-                onSubmit={(name) => window.hub.renameCategory(c.id, name)}
-                onCancel={() => setMode('view')}
-              />
-            </li>
-          ) : (
-            <li key={c.id} className="category-item">
-              <span>{c.name}</span>
-              <span className="spacer" />
-              <button className="btn small ghost" onClick={() => setMode(c.id)}>Rename</button>
-              <DeleteButton label="Delete" onDelete={() => window.hub.deleteCategory(c.id)} />
-            </li>
-          )
-        )}
-      </ul>
-      {mode === 'new' ? (
-        <NameForm
-          placeholder="e.g. Calendar, CRM, Finance…"
-          submitLabel="Create"
-          onSubmit={(name) => window.hub.createCategory(name)}
-          onCancel={() => setMode('view')}
-        />
-      ) : (
-        <button className="btn small" onClick={() => setMode('new')}>New category</button>
-      )}
-    </details>
   )
 }

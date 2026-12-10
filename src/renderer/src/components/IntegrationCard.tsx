@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import type { AccountInfo, HubState, IntegrationInfo, MailDestination } from '@shared/types'
-import { errorMessage, toggleMailDestination } from '../util'
+import type { AccountInfo, HubState, IntegrationInfo } from '@shared/types'
+import { errorMessage } from '../util'
 import { AppIcon } from './AppIcon'
 import { AccountSettingsPanel } from './AccountSettings'
-import { CategoryChecks } from './CategoryChecks'
+import { AccessSelect } from './AccessSelect'
+import { CategoryPicker } from './CategoryPicker'
 
 function AccountRow({
   account,
@@ -43,7 +44,6 @@ function AccountRow({
     <li className="account">
       <div className="account-main">
         <span className="identity-main">{account.identity}</span>
-        {account.settings.readOnly && <span className="tag">Read-only</span>}
         {integration.settings
           .filter((d) => d.kind !== 'local-path' && account.settings.values[d.key])
           .map((d) => {
@@ -97,14 +97,32 @@ function AccountRow({
         </div>
       )}
       {mode === 'settings' && <AccountSettingsPanel account={account} defs={integration.settings} onClose={reset} />}
-      {mode !== 'move' && account.entityId && (
-        <div className="account-categories full">
-          <CategoryChecks
-            categories={state.categories}
-            value={account.categoryIds}
-            disabled={busy !== null}
-            onChange={(ids) => void act('categories', () => window.hub.moveAccount(account.id, { entityId: account.entityId!, categoryIds: ids }))}
-          />
+      {mode !== 'move' && (
+        <div className="account-roles full">
+          {account.entityId && (
+            <CategoryPicker
+              categories={state.categories}
+              value={account.categoryIds}
+              disabled={busy !== null}
+              onChange={(ids) => void act('categories', () => window.hub.moveAccount(account.id, { entityId: account.entityId!, categoryIds: ids }))}
+            />
+          )}
+          <div className="access-group">
+            <AccessSelect
+              label="Claude"
+              title="What Claude Code in the terminal (and other MCP clients) may do with this account"
+              value={account.settings.claudeAccess}
+              disabled={busy !== null}
+              onChange={(claudeAccess) => void act('access', () => window.hub.updateAccountSettings(account.id, { claudeAccess }))}
+            />
+            <AccessSelect
+              label="Email agent"
+              title="What the email agent may do with this account"
+              value={account.settings.agentAccess}
+              disabled={busy !== null}
+              onChange={(agentAccess) => void act('access', () => window.hub.updateAccountSettings(account.id, { agentAccess }))}
+            />
+          </div>
         </div>
       )}
       {(error ?? account.error) && <p className="error full">{error ?? account.error}</p>}
@@ -112,42 +130,13 @@ function AccountRow({
   )
 }
 
-/** Lets the email agent use this app (or not). */
-function MailAccess({ access }: { access: MailDestination }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const toggle = async () => {
-    setBusy(true)
-    setError(null)
-    try {
-      const state = await window.hub.getState()
-      await toggleMailDestination(state.mailAgent, access.id)
-    } catch (e) {
-      setError(errorMessage(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <div className="card-foot">
-      <label className="check">
-        <input type="checkbox" checked={access.selected} disabled={busy} onChange={() => void toggle()} />
-        <span>Email agent can use {access.name}</span>
-      </label>
-      {error && <p className="error">{error}</p>}
-    </div>
-  )
-}
-
 export function IntegrationCard({
   integration,
   state,
-  mailAccess,
   onAddAccount
 }: {
   integration: IntegrationInfo
   state: HubState
-  mailAccess?: MailDestination
   onAddAccount?: () => void
 }) {
   const { accounts, toolCount } = integration
@@ -171,7 +160,6 @@ export function IntegrationCard({
           <AccountRow key={account.id} account={account} integration={integration} state={state} />
         ))}
       </ul>
-      {mailAccess && accounts.length > 0 && <MailAccess access={mailAccess} />}
     </section>
   )
 }
