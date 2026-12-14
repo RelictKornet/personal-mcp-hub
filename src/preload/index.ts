@@ -8,6 +8,11 @@ const api: HubApi = {
     ipcRenderer.on('state-changed', handler)
     return () => ipcRenderer.removeListener('state-changed', handler)
   },
+  onOpenRun: (listener) => {
+    const handler = (_event: unknown, id: number): void => listener(id)
+    ipcRenderer.on('open-run', handler)
+    return () => ipcRenderer.removeListener('open-run', handler)
+  },
   searchCatalog: (query) => ipcRenderer.invoke('search-catalog', query),
   addAccount: (target, alias, values, placement) => ipcRenderer.invoke('add-account', target, alias, values, placement),
   chooseFolder: (allowFiles) => ipcRenderer.invoke('choose-folder', allowFiles),

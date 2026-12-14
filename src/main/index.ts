@@ -167,6 +167,18 @@ function registerIpc(): void {
   })
 }
 
+/** Shows a processed email in the window, e.g. when its link in a task is opened. */
+function openRun(id: number): void {
+  if (!window) createWindow()
+  const target = window!
+  const send = (): void => target.webContents.send('open-run', id)
+  if (target.webContents.isLoading()) target.webContents.once('did-finish-load', send)
+  else send()
+  target.show()
+  app.focus({ steal: true })
+  target.focus()
+}
+
 function createWindow(): void {
   window = new BrowserWindow({
     width: 720,
@@ -214,6 +226,7 @@ if (!app.requestSingleInstanceLock()) {
       db.setSetting('last_client', JSON.stringify(lastClient))
       broadcastSoon()
     })
+    mcpEvents.on('open-run', openRun)
 
     registerIpc()
     await startServer()

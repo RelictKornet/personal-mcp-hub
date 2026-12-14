@@ -9,6 +9,7 @@ import { ACCESS_LABELS, accessOf, accountNotes, apiClient, categoryGlossary, hub
 import { handleOAuthCallback } from '../connectors/oauth'
 import * as upstream from '../connectors/upstream'
 import * as db from '../db'
+import { createDraft } from '../mail/drafts'
 import * as mailFiles from '../mail/files'
 import { unsubscribe } from '../mail/unsubscribe'
 import { escapeHtml, resultPage } from '../oauth/loopback'
@@ -44,7 +45,10 @@ Use every account for what it is used as. Connected accounts:
 ${lines.join('\n')}`
 }
 
-/** Emits `request` with `{ clientName?: string }` for every authenticated MCP request. */
+/**
+ * Emits `request` with `{ clientName?: string }` for every authenticated MCP request, and
+ * `open-run` with the id of a processed email when its link (see emailRunLink) is opened.
+ */
 export const mcpEvents = new EventEmitter()
 
 interface HubTool {
@@ -185,6 +189,9 @@ const FOLDER = {
   description: 'Optional subfolder inside the files folder, e.g. "Rechnungen/2026". Created if missing.'
 }
 
+const stringList = (v: unknown): string[] | undefined =>
+  Array.isArray(v) ? v.map(String) : typeof v === 'string' && v.trim() ? v.split(/[,;\n]/) : undefined
+
 const optionalInt = (v: unknown): number | undefined => (v === undefined || v === null || v === '' ? undefined : Number(v))
 const optionalString = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined)
 
@@ -267,6 +274,40 @@ function mailFileTools(): HubTool[] {
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
       },
       call: async (args) => textResult(await unsubscribe(optionalInt(args.mail_id)))
+    },
+    {
+      tool: {
+        name: 'mail_create_draft',
+        title: 'Mail: save a draft (never sends)',
+        description:
+          'Save an email as a draft in Apple Mail\'s Drafts mailbox. It is never sent: the hub has no way to send it, the user reviews and sends it in Mail. ' +
+          'Pass mail_id to draft a reply to that email: the recipient, the "Re:" subject, the sending account and the quoted original are filled in. ' +
+          'Otherwise pass "to" and "subject".',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            mail_id: { type: 'integer', description: 'Optional. The Mail-ID of the email to reply to (from the email header).' },
+            reply_all: { type: 'boolean', description: 'Optional, with mail_id: also copy the other recipients of that email.' },
+            to: { type: 'array', items: { type: 'string' }, description: 'Recipient email addresses. Optional with mail_id (then the sender of that email).' },
+            cc: { type: 'array', items: { type: 'string' }, description: 'Optional CC email addresses.' },
+            subject: { type: 'string', description: 'Optional with mail_id (then "Re: <subject>").' },
+            body: { type: 'string', description: 'The text of the email, as plain text.' }
+          },
+          required: ['body']
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+      },
+      call: async (args) =>
+        textResult(
+          await createDraft({
+            mailId: optionalInt(args.mail_id),
+            replyAll: args.reply_all === true,
+            to: stringList(args.to),
+            cc: stringList(args.cc),
+            subject: optionalString(args.subject),
+            body: String(args.body ?? '')
+          })
+        )
     }
   ]
 }
@@ -317,11 +358,27 @@ async function collectTools(caller: Caller): Promise<HubTool[]> {
   return [...tools.values()]
 }
 
+/** The link that opens a processed email (its steps and chat) in the hub; served by this server. */
+export const emailRunLink = (base: string, runId: number): string => new URL(`/open/email/${runId}`, base).toString()
+
+// To-do tools whose tasks get the link to the email they came from, and the field it goes in.
+const TASK_LINK_FIELDS: Record<string, string> = { tasks_create_task: 'notes' }
+
+/** Adds the email's hub link to a new to-do task, unless the agent already put it there. */
+function withEmailLink(tool: string, args: Record<string, unknown>, link: string): Record<string, unknown> {
+  const field = TASK_LINK_FIELDS[tool]
+  if (!field) return args
+  const current = typeof args[field] === 'string' ? (args[field] as string).trimEnd() : ''
+  if (current.includes(link)) return args
+  return { ...args, [field]: `${current}${current ? '\n\n' : ''}Email in Personal MCP Hub: ${link}` }
+}
+
 /**
  * `only`: tool names the client asked to be limited to (X-Hub-Tools header), all tools otherwise.
  * `caller`: whose access settings apply (X-Hub-Caller header "mail-agent" for the email agent).
+ * `emailLink`: the email agent's run is about this email (X-Hub-Email-Run header); new tasks link to it.
  */
-function buildMcpServer(caller: Caller, only?: Set<string>): Server {
+function buildMcpServer(caller: Caller, only?: Set<string>, emailLink?: string): Server {
   const server = new Server(
     { name: 'personal-mcp-hub', version: '0.3.0' },
     { capabilities: { tools: {} }, instructions: instructions(caller) }
@@ -335,7 +392,8 @@ function buildMcpServer(caller: Caller, only?: Set<string>): Server {
     const tool = (await getTools()).find((t) => t.tool.name === request.params.name)
     if (!tool) return errorResult(`Unknown tool: ${request.params.name}. The account may have been removed.`)
     try {
-      return await tool.call(request.params.arguments ?? {})
+      const args = request.params.arguments ?? {}
+      return await tool.call(emailLink ? withEmailLink(tool.tool.name, args, emailLink) : args)
     } catch (error) {
       return errorResult(error)
     }
@@ -396,6 +454,21 @@ export function startMcpServer(port: number, token: string): Promise<HttpServer>
       return
     }
 
+    // The link in a task: opens that processed email in the hub. It only shows the window, so no token is needed.
+    const openRun = url.pathname.match(/^\/open\/email\/(\d+)$/)
+    if (openRun && req.method === 'GET') {
+      const id = Number(openRun[1])
+      const known = db.getMailRunDetail(id) !== null
+      if (known) mcpEvents.emit('open-run', id)
+      res.writeHead(known ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(
+        known
+          ? resultPage('Opened in Personal MCP Hub', 'The email is shown in the hub. You can close this tab.')
+          : resultPage('Email not found', 'It is no longer in the hub\'s history.')
+      )
+      return
+    }
+
     if (url.pathname !== '/mcp') return sendError(res, 404, 'Not found')
     // Reject browsers (cross-site requests) and unauthenticated callers.
     if (req.headers.origin) return sendError(res, 403, 'Forbidden')
@@ -410,7 +483,9 @@ export function startMcpServer(port: number, token: string): Promise<HttpServer>
       const header = req.headers['x-hub-tools']
       const only = typeof header === 'string' ? new Set(header.split(',').map((t) => t.trim())) : undefined
       const caller: Caller = req.headers['x-hub-caller'] === 'mail-agent' ? 'agent' : 'claude'
-      const server = buildMcpServer(caller, only)
+      const runHeader = req.headers['x-hub-email-run']
+      const emailRun = caller === 'agent' && typeof runHeader === 'string' && /^\d+$/.test(runHeader) ? Number(runHeader) : undefined
+      const server = buildMcpServer(caller, only, emailRun === undefined ? undefined : emailRunLink(`http://127.0.0.1:${port}`, emailRun))
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
       res.on('close', () => {
         void transport.close()

@@ -253,6 +253,8 @@ export type AddTarget = { catalogId: string } | { integrationId: string }
 export interface HubApi {
   getState(): Promise<HubState>
   onStateChanged(listener: (state: HubState) => void): () => void
+  /** A processed email's link was opened: show that email. */
+  onOpenRun(listener: (runId: number) => void): () => void
   searchCatalog(query: string): Promise<CatalogEntry[]>
   addAccount(target: AddTarget, alias: string, values: Record<string, string>, placement?: Placement): Promise<AccountInfo>
   /** Opens a folder picker (or folder-or-file picker); null when cancelled. */

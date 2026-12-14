@@ -48,6 +48,18 @@ export function App() {
     requestAnimationFrame(() => window.scrollTo(0, y))
   }, [])
 
+  // A task's link to its email was opened: show that email, with the email page under it for Back.
+  useEffect(
+    () =>
+      window.hub.onOpenRun((runId) => {
+        scrolls.current = [0, 0]
+        setAdding(null)
+        setStack([{ page: 'home' }, { page: 'mail' }, { page: 'run', runId }])
+        window.scrollTo(0, 0)
+      }),
+    []
+  )
+
   // Escape goes up one level, unless a dialog or a text field has it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

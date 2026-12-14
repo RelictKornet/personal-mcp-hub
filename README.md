@@ -90,6 +90,15 @@ the newsletter went to. Links in the email body and unsubscribe web pages are ne
 private network addresses are refused. Allow *Unsubscribe from newsletters* and say in the instructions
 which senders to unsubscribe from.
 
+**Drafts.** `mail_create_draft` saves an email in Mail's Drafts mailbox and never sends it: the hub has no send
+command for drafts, you review and send them in Mail. With a Mail-ID it drafts a reply (sender as recipient, "Re:"
+subject, the account the email arrived in, the original quoted). Allow *Draft replies* and say in the instructions
+which emails to draft replies for.
+
+**Links back to the email.** Every task the agent creates links to the processed email in the hub
+(`http://127.0.0.1:<port>/open/email/<id>`): opening it shows that email, its steps and its chat in the hub window.
+The hub adds the link to Google Tasks notes itself, and tells the agent to put it in tasks it creates elsewhere.
+
 1. Click **Install Mail script**. It is compiled into `~/Library/Application Scripts/com.apple.mail/Personal MCP Hub.scpt`.
 2. In Mail open **Settings → Rules → Add Rule**, choose which messages count, and set the action to
    **Run AppleScript → Personal MCP Hub**. Mail must be open for rules to run.
@@ -128,7 +137,7 @@ in the Keychain) and rejects browser requests. New Claude Code sessions see thes
 | `sheets_find_spreadsheets`, `sheets_create_spreadsheet`, `sheets_get_spreadsheet`, `sheets_get_values`, `sheets_update_values`, `sheets_append_values`, `sheets_add_tab`, `sheets_batch_update` | Google Sheets |
 | `drive_search`, `drive_list_folder`, `drive_read_file`, `drive_create_file`, `drive_create_folder`, `drive_move_rename` | Google Drive |
 | `folder_list`, `folder_read`, `folder_search`, `folder_write` | Local folders |
-| `mail_list_attachments`, `mail_save_attachments`, `mail_save_as_pdf`, `mail_unsubscribe` | Apple Mail |
+| `mail_list_attachments`, `mail_save_attachments`, `mail_save_as_pdf`, `mail_unsubscribe`, `mail_create_draft` | Apple Mail |
 | `notion-*` | Notion's own tools (e.g. `notion-search`, `notion-create-pages`) |
 
 Every tool takes an optional `account` argument (account name, i.e. the entity, or identity; `hub_account` if the
