@@ -27,8 +27,11 @@ const RUN_TIMEOUT_MS = 5 * 60_000
 const MAX_BUDGET_USD = '0.50'
 // The hub checks Mail only when the Mail rule signals new mail: shortly after, and once more later.
 const SWEEP_DELAY_MS = 8_000
-// How far back a check looks at most, e.g. after the hub was closed for a while.
-const MAX_LOOKBACK_S = 24 * 60 * 60
+// A check always looks back a day; after a gap (Mac off, Mail or the hub closed) it looks back to the
+// last successful check, at most 30 days. Mail older than a day is only taken if it is still unread:
+// what the user already read they handled themselves.
+const RECENT_S = 24 * 60 * 60
+const MAX_LOOKBACK_S = 30 * 24 * 60 * 60
 
 /**
  * What the agent may do, and the hub tools that needs. `local` ones need no connected account.
@@ -353,14 +356,19 @@ export async function startMailAgent(dataDir: string, server: { url: string; tok
   // Message files written by earlier versions of the rule script; a pending trigger is kept.
   for (const name of await readdir(inboxDir)) if (name !== 'trigger') await rm(join(inboxDir, name), { force: true })
   watcher = watch(inboxDir, () => void onRuleTrigger())
-  // Handles mail that arrived while the hub was closed.
+  // Handles mail that arrived while the hub was closed, with or without a signal from the Mail rule.
   await onRuleTrigger()
+  scheduleSweep(SWEEP_DELAY_MS)
   // Emails processed before marking existed are marked as read once.
   if (settings().markRead && db.getSetting('mail_read_all') !== '1') void markAllRead()
   // Emails that failed for a temporary reason (e.g. while the hub was closed or offline) get another try.
   signedOut = db.failedMailRuns().some((r) => isAuthError(r.summary))
   setTimeout(autoRetry, 30_000)
-  retryTimer = setInterval(autoRetry, AUTO_RETRY_MS)
+  retryTimer = setInterval(() => {
+    autoRetry()
+    // Also checks Mail now and then, in case the Mail rule did not fire.
+    scheduleSweep(0)
+  }, AUTO_RETRY_MS)
 }
 
 export function stopMailAgent(): void {
@@ -397,13 +405,17 @@ async function sweep(): Promise<void> {
   sweeping = true
   try {
     const enabledAt = Number(db.getSetting('mail_enabled_at') ?? Date.now())
-    const lookback = Math.min(MAX_LOOKBACK_S, (Date.now() - enabledAt) / 1000 + 60)
+    const startedAt = Date.now()
+    const lastSweep = Number(db.getSetting('mail_last_sweep') ?? enabledAt)
+    const since = Math.max(enabledAt, Math.min(lastSweep, startedAt - RECENT_S * 1000))
+    const lookback = Math.min(MAX_LOOKBACK_S, (startedAt - since) / 1000 + 60)
     const [nowLine, ...lines] = (await mailScript(recentMessagesScript(lookback))).split('\n')
     const now = Number(nowLine)
     for (const line of lines) {
-      const [offset, mailId, messageId = ''] = line.split('\t')
+      const [offset, mailId, messageId = '', read = 'false'] = line.split('\t')
       if (!mailId) continue
       const received = now + Number(offset)
+      if (read.trim() === 'true' && now - received > RECENT_S) continue
       // Mail can show old messages as new, e.g. after a resync; only mail from after turning the agent on counts.
       if (received * 1000 < enabledAt) continue
       const key = messageId.trim() || `mail-id:${mailId}`
@@ -413,6 +425,7 @@ async function sweep(): Promise<void> {
     }
     incoming.sort((a, b) => a.received - b.received || a.mailId - b.mailId)
     lastSweepError = ''
+    db.setSetting('mail_last_sweep', String(startedAt))
   } catch (error) {
     const message = (error as Error).message
     // Reported once, not on every poll.

@@ -52,7 +52,7 @@ end using terms from
 
 /**
  * Lists inbox messages received in the last `seconds`, one per line:
- * "<received unix seconds>\t<Mail id>\t<Message-ID>". Receive times are computed in the shell because
+ * "<received offset seconds>\t<Mail id>\t<Message-ID>\t<read: true|false>". Receive times are computed in the shell because
  * AppleScript integers overflow at 2^29 and its date strings depend on the locale.
  */
 export function recentMessagesScript(seconds: number): string {
@@ -68,7 +68,7 @@ tell application "Mail"
 				set messageId to message id of m
 			end try
 			set offsetSeconds to ((date received of m) - nowDate) as integer
-			set out to out & offsetSeconds & tab & (id of m) & tab & messageId & linefeed
+			set out to out & offsetSeconds & tab & (id of m) & tab & messageId & tab & ((read status of m) as string) & linefeed
 		end try
 	end repeat
 end tell
