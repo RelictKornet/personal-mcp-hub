@@ -123,3 +123,24 @@ export function messageSourceScript(mailId?: number): string {
 	return ((id of m) as string) & linefeed & (source of m)
 end tell`
 }
+
+/**
+ * Gives inbox messages a red background in Mail, so unprocessed ones stand out. Messages that left
+ * the inbox are skipped. Returns how many were marked.
+ */
+export function markProcessedScript(mailIds: number[]): string {
+  const ids = mailIds.map((id) => Math.trunc(id)).filter((id) => id > 0)
+  return `set marked to 0
+tell application "Mail"
+	repeat with targetId in {${ids.join(', ')}}
+		try
+			set found to (messages of inbox whose id is (targetId as integer))
+			if found is not {} then
+				set background color of (item 1 of found) to red
+				set marked to marked + 1
+			end if
+		end try
+	end repeat
+end tell
+return marked as string`
+}

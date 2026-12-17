@@ -13,6 +13,7 @@ import * as mailAgent from './mail/agent'
 import { filesFolder, setFilesFolder } from './mail/files'
 import { mcpEvents, startMcpServer } from './mcp/server'
 import { getProvider, listProviders } from './oauth'
+import { installKeepAlive } from './keepalive'
 import { hubEvents } from './status'
 import type { AddTarget, HubState, MailAgentChanges, Placement, ServerStatus } from '@shared/types'
 
@@ -64,31 +65,62 @@ function broadcastSoon(): void {
   }, 200)
 }
 
-function ensureBearerToken(): string {
-  let token = getSecret('mcp-bearer-token')
-  if (!token) {
-    token = randomBytes(32).toString('hex')
+/**
+ * The token Claude's registration holds. A new one would lock Claude out, so it is never replaced:
+ * a copy in the database covers a Keychain that is locked or slow right after login.
+ */
+async function ensureBearerToken(): Promise<string> {
+  const saved = db.getSetting('mcp_bearer_token')
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const token = getSecret('mcp-bearer-token')
+      if (token) {
+        if (token !== saved) db.setSetting('mcp_bearer_token', token)
+        return token
+      }
+      break
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 2_000))
+    }
+  }
+  if (saved) return saved
+  const token = randomBytes(32).toString('hex')
+  db.setSetting('mcp_bearer_token', token)
+  try {
     setSecret('mcp-bearer-token', token)
+  } catch {
+    // The database copy is enough.
   }
   return token
 }
 
+const port = (): number => Number(db.getSetting('port') ?? DEFAULT_PORT)
+
 async function startServer(): Promise<void> {
-  const port = Number(db.getSetting('port') ?? DEFAULT_PORT)
-  const url = `http://127.0.0.1:${port}/mcp`
+  const url = `http://127.0.0.1:${port()}/mcp`
   try {
-    httpServer = await startMcpServer(port, bearerToken)
+    httpServer = await startMcpServer(port(), bearerToken)
     serverStatus = { running: true, url }
-    setCallbackBase(`http://127.0.0.1:${port}`)
+    setCallbackBase(`http://127.0.0.1:${port()}`)
+    // If the server ever stops listening, start it again.
+    httpServer.on('close', () => {
+      serverStatus = { running: false, url, error: 'The MCP server stopped; restarting…' }
+      broadcastSoon()
+      if (!quitting) setTimeout(() => void startServer(), 2_000)
+    })
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     serverStatus = {
       running: false,
       url,
-      error: code === 'EADDRINUSE' ? `Port ${port} is already in use.` : (error as Error).message
+      error: code === 'EADDRINUSE' ? `Port ${port()} is already in use. Retrying…` : (error as Error).message
     }
+    // E.g. the port is still held by a hub that is shutting down: keep trying.
+    if (!quitting) setTimeout(() => void startServer().then(broadcast), 5_000)
   }
 }
+
+let quitting = false
 
 function registerIpc(): void {
   ipcMain.handle('get-state', () => buildState())
@@ -159,6 +191,9 @@ function registerIpc(): void {
   })
   ipcMain.handle('install-mail-script', () => mailAgent.installMailScript())
   ipcMain.handle('process-selected-email', () => mailAgent.processSelectedEmail())
+  ipcMain.handle('retry-failed-mail-runs', () => mailAgent.retryFailedMailRuns())
+  ipcMain.handle('retry-mail-run', (_e, id: number) => mailAgent.retryMailRun(Number(id)))
+  ipcMain.handle('set-claude-token', (_e, token: string) => mailAgent.setClaudeToken(String(token ?? '')))
   ipcMain.handle('get-mail-run', (_e, id: number) => mailAgent.mailRunDetail(Number(id)))
   ipcMain.handle('send-mail-chat', (_e, id: number, text: string) => mailAgent.sendMailChat(Number(id), String(text ?? '')))
   ipcMain.handle('search-mail-runs', (_e, query: string, page: number, pageSize: number) => {
@@ -205,6 +240,10 @@ function createWindow(): void {
   else void window.loadFile(join(__dirname, '../renderer/index.html'))
 }
 
+// One failing connector or email must never take the MCP server down with it.
+process.on('uncaughtException', (error) => console.error('Uncaught exception:', error))
+process.on('unhandledRejection', (reason) => console.error('Unhandled rejection:', reason))
+
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
@@ -216,7 +255,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     db.openDatabase(app.getPath('userData'))
-    bearerToken = ensureBearerToken()
+    bearerToken = await ensureBearerToken()
     const savedClient = db.getSetting('last_client')
     lastClient = savedClient ? JSON.parse(savedClient) : null
 
@@ -230,12 +269,17 @@ if (!app.requestSingleInstanceLock()) {
 
     registerIpc()
     await startServer()
-    await mailAgent.startMailAgent(app.getPath('userData'), { url: serverStatus.url, token: bearerToken })
+    createWindow()
+    await installKeepAlive(port()).catch((error) => console.error('Keep-alive not installed:', error))
+    await mailAgent
+      .startMailAgent(app.getPath('userData'), { url: `http://127.0.0.1:${port()}/mcp`, token: bearerToken })
+      .catch((error) => console.error('Email agent did not start:', error))
     accounts.warmUpConnectors()
     // Keep sign-ins alive and find expired ones early: shortly after start, then every 6 hours.
     setTimeout(() => void accounts.checkSignIns(), 60_000)
     setInterval(() => void accounts.checkSignIns(), 6 * 60 * 60_000)
-    createWindow()
+    // Connectors that dropped (e.g. offline for a while) reconnect without waiting for a tool call.
+    setInterval(() => accounts.warmUpConnectors(), 5 * 60_000)
 
     app.on('activate', () => {
       if (!window) createWindow()
@@ -248,6 +292,7 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('before-quit', () => {
+    quitting = true
     disconnectAll()
     mailAgent.stopMailAgent()
     httpServer?.close()

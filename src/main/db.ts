@@ -53,7 +53,7 @@ export function openDatabase(dir: string): void {
   }
   // Since 0.3 the email agent keeps each email, what it did and its Claude session, for the detail page and chat.
   const runColumns = (db.prepare('PRAGMA table_info(mail_runs)').all() as { name: string }[]).map((c) => c.name)
-  for (const [name, type] of [['email', "TEXT NOT NULL DEFAULT ''"], ['steps', "TEXT NOT NULL DEFAULT '[]'"], ['result', "TEXT NOT NULL DEFAULT ''"], ['session_id', 'TEXT']]) {
+  for (const [name, type] of [['email', "TEXT NOT NULL DEFAULT ''"], ['steps', "TEXT NOT NULL DEFAULT '[]'"], ['result', "TEXT NOT NULL DEFAULT ''"], ['session_id', 'TEXT'], ['attempts', 'INTEGER NOT NULL DEFAULT 1']]) {
     if (!runColumns.includes(name)) db.exec(`ALTER TABLE mail_runs ADD COLUMN ${name} ${type}`)
   }
   db.exec(`
@@ -449,6 +449,10 @@ export function getSetting(key: string): string | null {
   return row?.value ?? null
 }
 
+export function deleteSetting(key: string): void {
+  db.prepare('DELETE FROM settings WHERE key = ?').run(key)
+}
+
 export function setSetting(key: string, value: string): void {
   db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(
     key,
@@ -487,6 +491,25 @@ export function finishMailRun(id: number, status: 'done' | 'error', summary: str
     Date.now(),
     id
   )
+}
+
+/** Starts a failed email over in the same entry. */
+export function restartMailRun(id: number): void {
+  db.prepare(
+    "UPDATE mail_runs SET status = 'running', summary = '', result = '', steps = '[]', session_id = NULL, cost_usd = NULL, finished_at = NULL, started_at = ?, attempts = attempts + 1 WHERE id = ?"
+  ).run(Date.now(), id)
+}
+
+/** Failed emails that can be processed again (their text was kept), oldest first. */
+export function failedMailRuns(): { id: number; email: string; summary: string; attempts: number }[] {
+  return db
+    .prepare("SELECT id, email, summary, attempts FROM mail_runs WHERE status = 'error' AND email != '' ORDER BY id")
+    .all() as { id: number; email: string; summary: string; attempts: number }[]
+}
+
+/** The emails of processed runs, to find their messages in Mail. */
+export function doneMailRunEmails(): string[] {
+  return (db.prepare("SELECT email FROM mail_runs WHERE status = 'done' AND email != ''").all() as { email: string }[]).map((r) => r.email)
 }
 
 export function failRunningMailRuns(summary: string): void {

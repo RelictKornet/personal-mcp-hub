@@ -102,6 +102,7 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
+  const [token, setToken] = useState('')
 
   // Take over the saved prompt when it changes; unsaved edits stay otherwise.
   useEffect(() => setPrompt(agent.prompt), [agent.prompt])
@@ -150,6 +151,15 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
           {agent.enabled ? 'Turn off' : 'Turn on'}
         </button>
       </div>
+
+      {agent.signedOut && (
+        <div className="notice">
+          <span>
+            Claude Code is signed out, so emails can’t be processed. Sign in again (run <code>claude</code> in Terminal, then{' '}
+            <code>/login</code>) or set a long-lived token under settings. Failed emails are processed again by themselves once it works.
+          </span>
+        </div>
+      )}
 
       <details className="fold" open={!agent.scriptInstalled}>
         <summary>Instructions and settings</summary>
@@ -210,6 +220,50 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
             </button>
           </dd>
 
+          <dt>In Mail</dt>
+          <dd>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={agent.markProcessed}
+                disabled={busy !== null}
+                onChange={() => void update({ markProcessed: !agent.markProcessed })}
+              />
+              <span>Color processed emails red, so unprocessed ones stand out</span>
+            </label>
+          </dd>
+
+          <dt>Claude sign-in</dt>
+          <dd>
+            <span className={agent.hasClaudeToken ? '' : 'muted'}>
+              {agent.hasClaudeToken ? 'Long-lived token set' : 'Uses your Claude Code login'}
+            </span>
+            <input
+              type="password"
+              placeholder="Paste token from “claude setup-token”"
+              value={token}
+              onChange={(e) => setToken(e.target.value)}
+            />
+            <button
+              className="btn small"
+              disabled={busy !== null || !token.trim()}
+              onClick={() => void act('token', async () => {
+                await window.hub.setClaudeToken(token)
+                setToken('')
+              })}
+            >
+              Save
+            </button>
+            {agent.hasClaudeToken && (
+              <button className="btn small ghost" disabled={busy !== null} onClick={() => void act('token', () => window.hub.setClaudeToken(''))}>
+                Remove
+              </button>
+            )}
+            <span className="muted small-print">
+              Optional. A token from <code>claude setup-token</code> lasts a year, so the agent keeps working when the normal login runs out.
+            </span>
+          </dd>
+
           <dt>Model</dt>
           <dd>
             <select value={agent.model} disabled={busy !== null} onChange={(e) => void update({ model: e.target.value })}>
@@ -225,6 +279,16 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
 
       <div className="mail-activity-head">
         <h3>Processed emails</h3>
+        {agent.failedCount > 0 && (
+          <button
+            className="btn small"
+            disabled={busy !== null}
+            title="Processes every failed email again, oldest first"
+            onClick={() => void act('retry', async () => void (await window.hub.retryFailedMailRuns()))}
+          >
+            {busy === 'retry' ? 'Queuing…' : `Retry failed (${agent.failedCount})`}
+          </button>
+        )}
         <button
           className="btn small"
           disabled={busy !== null}

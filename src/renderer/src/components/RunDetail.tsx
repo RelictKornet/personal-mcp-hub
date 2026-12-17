@@ -144,6 +144,17 @@ export function RunDetail({ id, state, onBack }: { id: number; state: HubState; 
         ) : (
           <p className={run.status === 'error' ? 'error' : 'output'}>{run.result || run.summary || 'Done.'}</p>
         )}
+        {run.status === 'error' && run.email && (
+          <button
+            className="btn small"
+            onClick={() => {
+              setError(null)
+              window.hub.retryMailRun(id).catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+            }}
+          >
+            Process again
+          </button>
+        )}
       </section>
 
       <section className="panel">

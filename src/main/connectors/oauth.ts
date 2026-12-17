@@ -53,6 +53,8 @@ export function waitForCallback(state: string, signal: AbortSignal, timeoutMs = 
 export class HubOAuthProvider implements OAuthClientProvider {
   authorizationUrl?: URL
   lastState?: string
+  // When tokens were last saved; a failure reported right after a successful refresh is stale.
+  private savedAt = 0
 
   constructor(
     private readonly store: StoredOAuth,
@@ -93,6 +95,7 @@ export class HubOAuthProvider implements OAuthClientProvider {
 
   saveTokens(tokens: OAuthTokens): void {
     this.store.tokens = tokens
+    this.savedAt = Date.now()
     this.persist()
   }
 
@@ -110,6 +113,8 @@ export class HubOAuthProvider implements OAuthClientProvider {
   }
 
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
+    // A parallel request refreshed the tokens a moment ago: they are good, keep the sign-in.
+    if (scope !== 'verifier' && scope !== 'discovery' && Date.now() - this.savedAt < 60_000) return
     if (scope === 'all' || scope === 'client') delete this.store.client
     if (scope === 'all' || scope === 'tokens') delete this.store.tokens
     if (scope === 'all' || scope === 'verifier') delete this.store.verifier

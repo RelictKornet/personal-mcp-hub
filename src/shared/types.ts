@@ -230,12 +230,20 @@ export interface MailAgentStatus {
   filesFolder: string
   /** Whether the Mail rule script is installed. */
   scriptInstalled: boolean
+  /** Processed emails get a red background in Mail. */
+  markProcessed: boolean
+  /** A long-lived Claude token is set for the agent's runs. */
+  hasClaudeToken: boolean
+  /** The last runs failed because Claude Code is signed out. */
+  signedOut: boolean
+  /** Failed emails that can be processed again. */
+  failedCount: number
   busy: boolean
   queued: number
   runs: MailRun[]
 }
 
-export type MailAgentChanges = Partial<{ enabled: boolean; prompt: string; model: string; destinations: string[] }>
+export type MailAgentChanges = Partial<{ enabled: boolean; prompt: string; model: string; destinations: string[]; markProcessed: boolean }>
 
 export interface HubState {
   server: ServerStatus
@@ -284,6 +292,11 @@ export interface HubApi {
   showFilesFolder(): Promise<void>
   installMailScript(): Promise<void>
   processSelectedEmail(): Promise<void>
+  /** Processes all failed emails again; resolves with how many were queued. */
+  retryFailedMailRuns(): Promise<number>
+  retryMailRun(id: number): Promise<void>
+  /** Saves a long-lived Claude token for the agent ("" removes it). */
+  setClaudeToken(token: string): Promise<void>
   /** Processed emails matching all keywords, newest first; page starts at 1. */
   searchMailRuns(query: string, page: number, pageSize: number): Promise<{ runs: MailRun[]; total: number }>
   getMailRun(id: number): Promise<MailRunDetail | null>

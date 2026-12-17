@@ -472,7 +472,10 @@ export async function removeAccount(accountId: string): Promise<void> {
     const tokens = getJsonSecret<NativeCredentials>(credentialsKey(accountId))?.tokens
     if (tokens) await getProvider(integration.service.auth.provider).revoke(tokens)
   }
-  if (integration.kind === 'connector') upstream.disconnect(accountId)
+  if (integration.kind === 'connector') {
+    upstream.disconnect(accountId)
+    upstream.forgetTools(accountId)
+  }
   deleteSecret(credentialsKey(accountId))
   tokenCache.delete(accountId)
   db.deleteAccount(accountId)

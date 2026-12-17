@@ -9,7 +9,8 @@ import { findClaudeCli, SERVER_NAME } from '../claude'
 import * as db from '../db'
 import { loginShellPath } from '../executables'
 import { hubEvents } from '../status'
-import { mailRuleScript, messageByIdScript, recentMessagesScript, selectedMessageScript } from './applescript'
+import { markProcessedScript, mailRuleScript, messageByIdScript, recentMessagesScript, selectedMessageScript } from './applescript'
+import { deleteSecret, getSecret, setSecret } from '../keychain'
 import { filesFolder } from './files'
 import { mailScript } from './osascript'
 import { emailRunLink } from '../mcp/server'
@@ -140,6 +141,19 @@ const incoming: { key: string; received: number; mailId: number }[] = []
 const queuedKeys = new Set<string>()
 // Text from "Process selected email"; runs before incoming mail.
 const manual: string[] = []
+// Failed emails to process again, by run id; run before new mail so the inbox is handled in order.
+const retries: number[] = []
+let retryTimer: NodeJS.Timeout | null = null
+// How often failed emails are retried by themselves when the failure looks temporary.
+const AUTO_RETRY_MS = 15 * 60_000
+const MAX_AUTO_ATTEMPTS = 5
+// Claude Code is signed out: nothing works until it is signed in again (or a token is set).
+const isAuthError = (message: string): boolean => /authenticat|\blog ?in\b|\bsign(ed)? ?(in|out)\b|oauth|\b401\b/i.test(message)
+// Failures that a later try can fix by itself.
+const isTemporary = (message: string): boolean =>
+  isAuthError(message) ||
+  /took longer|timed? ?out|exited with code|returned no result|interrupted|overloaded|rate.?limit|\b5\d\d\b|ECONN|network|fetch failed|did not answer|not running/i.test(message)
+const CLAUDE_TOKEN_KEY = 'claude-oauth-token'
 let busy = false
 let sweeping = false
 let sweepAgain = false
@@ -153,6 +167,8 @@ function settings() {
     enabled: db.getSetting('mail_enabled') === '1',
     prompt: db.getSetting('mail_prompt') ?? DEFAULT_PROMPT,
     model: db.getSetting('mail_model') ?? 'sonnet',
+    // Processed emails get a red background in Mail, so unprocessed ones stand out. On unless turned off.
+    markProcessed: db.getSetting('mail_mark_processed') !== '0',
     destinations: JSON.parse(db.getSetting('mail_destinations') ?? '["google-tasks"]') as string[]
   }
 }
@@ -189,8 +205,12 @@ export async function mailAgentStatus(): Promise<MailAgentStatus> {
     })),
     filesFolder: filesFolder(),
     scriptInstalled: await exists(join(SCRIPT_DIR, SCRIPT_NAME)),
+    markProcessed: s.markProcessed,
+    hasClaudeToken: hasClaudeToken(),
+    signedOut: signedOut,
+    failedCount: db.failedMailRuns().length,
     busy,
-    queued: incoming.length + manual.length,
+    queued: incoming.length + manual.length + retries.length,
     runs: db.listMailRuns(20)
   }
 }
@@ -206,6 +226,10 @@ export function updateMailAgent(changes: MailAgentChanges): void {
   db.setSetting('mail_enabled', next.enabled ? '1' : '0')
   db.setSetting('mail_prompt', next.prompt)
   db.setSetting('mail_model', next.model)
+  if (changes.markProcessed !== undefined) {
+    db.setSetting('mail_mark_processed', changes.markProcessed ? '1' : '0')
+    if (changes.markProcessed) void markAllProcessed()
+  }
   // Only local abilities are kept here; apps are allowed per account.
   db.setSetting('mail_destinations', JSON.stringify(next.destinations.filter((id) => DESTINATIONS.some((d) => d.id === id && d.local))))
   hubEvents.emit('changed')
@@ -231,6 +255,89 @@ export async function processSelectedEmail(): Promise<void> {
   void drain()
 }
 
+function hasClaudeToken(): boolean {
+  try {
+    return Boolean(getSecret(CLAUDE_TOKEN_KEY))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * A long-lived Claude Code token (from \`claude setup-token\`) for the agent's runs, so they keep working
+ * when the normal Claude Code login runs out. Empty removes it.
+ */
+export function setClaudeToken(token: string): void {
+  const value = token.trim()
+  if (!value) deleteSecret(CLAUDE_TOKEN_KEY)
+  else if (!/^sk-ant-/.test(value)) throw new Error('That does not look like a Claude token. Run "claude setup-token" in Terminal and paste the token it prints.')
+  else setSecret(CLAUDE_TOKEN_KEY, value)
+  signedOut = false
+  hubEvents.emit('changed')
+  if (value) retryFailedMailRuns({ onlyTemporary: true })
+}
+
+/** Set when a run failed because Claude Code was signed out, until a run succeeds again. */
+let signedOut = false
+
+/** Queues failed emails to be processed again; all of them, or only those whose failure looks temporary. */
+export function retryFailedMailRuns(options: { onlyTemporary?: boolean } = {}): number {
+  let added = 0
+  for (const run of db.failedMailRuns()) {
+    if (retries.includes(run.id)) continue
+    if (options.onlyTemporary && (!isTemporary(run.summary) || (!isAuthError(run.summary) && run.attempts >= MAX_AUTO_ATTEMPTS))) continue
+    retries.push(run.id)
+    added++
+  }
+  if (added) {
+    hubEvents.emit('changed')
+    void drain()
+  }
+  return added
+}
+
+/** Processes one failed email again. */
+export function retryMailRun(id: number): void {
+  const run = db.getMailRunDetail(id)
+  if (!run || run.status !== 'error') throw new Error('Only failed emails can be processed again.')
+  if (!run.email) throw new Error('The text of this email was not kept, so it cannot be processed again. Select it in Mail and use “Process selected email”.')
+  if (!retries.includes(id)) retries.push(id)
+  hubEvents.emit('changed')
+  void drain()
+}
+
+/** Retries temporary failures now and then; while Claude Code is signed out, only one email tests whether it is back. */
+function autoRetry(): void {
+  if (!settings().enabled || busy) return
+  if (signedOut) {
+    const probe = db.failedMailRuns().find((r) => isAuthError(r.summary))
+    if (probe && !retries.includes(probe.id)) {
+      retries.push(probe.id)
+      void drain()
+    }
+    return
+  }
+  retryFailedMailRuns({ onlyTemporary: true })
+}
+
+const mailIdOf = (email: string): number => Number(header(email, 'Mail-ID')) || 0
+
+/** Colors the message of a processed email red in Mail. */
+async function markProcessed(email: string): Promise<void> {
+  const id = mailIdOf(email)
+  if (!id || !settings().markProcessed) return
+  await mailScript(markProcessedScript([id])).catch(() => undefined)
+}
+
+/** Colors every processed email still in the inbox red, e.g. when the setting is turned on. */
+async function markAllProcessed(): Promise<void> {
+  const ids = [...new Set(db.doneMailRunEmails().map(mailIdOf).filter((id) => id > 0))]
+  for (let i = 0; i < ids.length; i += 40) {
+    await mailScript(markProcessedScript(ids.slice(i, i + 40))).catch(() => undefined)
+  }
+  db.setSetting('mail_marked_all', '1')
+}
+
 export async function startMailAgent(dataDir: string, server: { url: string; token: string }): Promise<void> {
   inboxDir = join(dataDir, 'mail-inbox')
   workDir = join(dataDir, 'mail-agent')
@@ -247,11 +354,18 @@ export async function startMailAgent(dataDir: string, server: { url: string; tok
   watcher = watch(inboxDir, () => void onRuleTrigger())
   // Handles mail that arrived while the hub was closed.
   await onRuleTrigger()
+  // Emails processed before marking existed get their color once.
+  if (settings().markProcessed && db.getSetting('mail_marked_all') !== '1') void markAllProcessed()
+  // Emails that failed for a temporary reason (e.g. while the hub was closed or offline) get another try.
+  signedOut = db.failedMailRuns().some((r) => isAuthError(r.summary))
+  setTimeout(autoRetry, 30_000)
+  retryTimer = setInterval(autoRetry, AUTO_RETRY_MS)
 }
 
 export function stopMailAgent(): void {
   watcher?.close()
   if (sweepTimer) clearTimeout(sweepTimer)
+  if (retryTimer) clearInterval(retryTimer)
 }
 
 /** The Mail rule touches a trigger file when mail arrives. */
@@ -316,9 +430,11 @@ async function sweep(): Promise<void> {
   void drain()
 }
 
-const nextItem = (): { key: string; mailId: number } | { text: string } | undefined => {
+const nextItem = (): { key: string; mailId: number } | { text: string } | { runId: number } | undefined => {
   const text = manual.shift()
   if (text !== undefined) return { text }
+  const runId = retries.shift()
+  if (runId !== undefined) return { runId }
   return incoming.shift()
 }
 
@@ -332,6 +448,12 @@ async function drain(): Promise<void> {
   try {
     for (let item = nextItem(); item; item = nextItem()) {
       let text = ''
+      if ('runId' in item) {
+        const run = db.getMailRunDetail(item.runId)
+        if (!run || run.status !== 'error' || !run.email) continue
+        await processEmail(run.email, item.runId)
+        continue
+      }
       if ('key' in item) {
         queuedKeys.delete(item.key)
         if (!settings().enabled) continue
@@ -351,10 +473,16 @@ async function drain(): Promise<void> {
   }
 }
 
-async function processEmail(email: string): Promise<void> {
+/** Processes one email; `retryOf` processes a failed one again in its own entry. */
+async function processEmail(email: string, retryOf?: number): Promise<void> {
   const text = email.slice(0, MAX_EMAIL_CHARS).trim()
-  const id = db.insertMailRun(header(email, 'From') || 'Unknown sender', header(email, 'Subject') || '(no subject)', text)
+  let id: number
+  if (retryOf !== undefined) {
+    id = retryOf
+    db.restartMailRun(id)
+  } else id = db.insertMailRun(header(email, 'From') || 'Unknown sender', header(email, 'Subject') || '(no subject)', text)
   hubEvents.emit('changed')
+  let succeeded = false
   try {
     const s = settings()
     const destinations = activeDestinations(s.destinations)
@@ -373,10 +501,21 @@ async function processEmail(email: string): Promise<void> {
     if (result.isError) throw new Error(result.text || 'Claude Code stopped.')
     const summary = result.text.split('\n').filter((line) => line.trim()).pop() ?? ''
     db.finishMailRun(id, 'done', summary.slice(0, 300), result.costUsd)
+    succeeded = true
   } catch (error) {
-    db.finishMailRun(id, 'error', (error as Error).message, null)
+    const message = (error as Error).message
+    db.finishMailRun(id, 'error', message, null)
+    if (isAuthError(message)) signedOut = true
   }
   hubEvents.emit('changed')
+  if (succeeded) {
+    await markProcessed(email)
+    // Claude Code works (again): emails that failed while it was signed out are processed now.
+    if (signedOut) {
+      signedOut = false
+      for (const run of db.failedMailRuns()) if (isAuthError(run.summary) && !retries.includes(run.id)) retries.push(run.id)
+    }
+  }
 }
 
 /** Every task the agent creates links back to the email in the hub. */
@@ -592,7 +731,14 @@ async function runClaude(options: {
 
 /** Runs the CLI with input on stdin and passes each JSON line of its output to onEvent. */
 async function runStreaming(cli: string, args: string[], input: string, onEvent: (event: Record<string, any>) => void): Promise<void> {
-  const env = { ...process.env, PATH: await loginShellPath() }
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: await loginShellPath() }
+  // A long-lived token keeps unattended runs working when the normal Claude Code login runs out.
+  try {
+    const token = getSecret(CLAUDE_TOKEN_KEY)
+    if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token
+  } catch {
+    // Keychain unavailable: use the normal login.
+  }
   return new Promise((resolve, reject) => {
     // Outside any project, so no project CLAUDE.md is picked up. Sessions are kept per folder, so resuming needs the same one.
     const child = spawn(cli, args, { cwd: workDir, env, stdio: ['pipe', 'pipe', 'pipe'] })

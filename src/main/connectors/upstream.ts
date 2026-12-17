@@ -7,6 +7,7 @@ import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotoc
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { ToolListChangedNotificationSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js'
+import * as db from '../db'
 import { findExecutable, loginShellPath } from '../executables'
 import { hubEvents, setAccountError } from '../status'
 import { HubOAuthProvider, waitForCallback, type StoredOAuth } from './oauth'
@@ -30,9 +31,53 @@ const PACKAGE_TIMEOUT_MS = 180_000
 const connections = new Map<string, Promise<Connection>>()
 const toolCounts = new Map<string, number>()
 
+// The tool list of every connector account is kept from its last successful connection, so its tools
+// stay listed for Claude even when the server is slow or briefly unreachable while Claude starts.
+const cacheKey = (accountId: string): string => `connector_tools:${accountId}`
+
+function cachedTools(accountId: string): Tool[] | null {
+  try {
+    const raw = db.getSetting(cacheKey(accountId))
+    return raw ? (JSON.parse(raw) as Tool[]) : null
+  } catch {
+    return null
+  }
+}
+
+function cacheTools(accountId: string, tools: Tool[]): void {
+  if (tools.length > 0) db.setSetting(cacheKey(accountId), JSON.stringify(tools))
+}
+
+export function forgetTools(accountId: string): void {
+  db.deleteSetting(cacheKey(accountId))
+  toolCounts.delete(accountId)
+}
+
 /** Tool count from the last successful connection, for display. */
 export function knownToolCount(accountId: string): number | undefined {
-  return toolCounts.get(accountId)
+  return toolCounts.get(accountId) ?? cachedTools(accountId)?.length
+}
+
+/**
+ * Token refreshes of remote servers, shared per refresh token. Parallel tool calls that all see an
+ * expired access token would otherwise each spend the same refresh token; servers that rotate refresh
+ * tokens reject the second one, which made the MCP SDK delete the fresh tokens and sign the account out.
+ */
+const refreshes = new Map<string, Promise<Response>>()
+
+const sharedRefreshFetch: typeof fetch = (input, init) => {
+  const body = init?.body
+  const refreshToken = body instanceof URLSearchParams && body.get('grant_type') === 'refresh_token' ? body.get('refresh_token') : null
+  if (!refreshToken) return fetch(input, init)
+  let pending = refreshes.get(refreshToken)
+  if (!pending) {
+    pending = fetch(input, init)
+    refreshes.set(refreshToken, pending)
+    // Kept a while so a late duplicate gets the same answer instead of a rejected reuse.
+    const forget = (): void => void setTimeout(() => refreshes.delete(refreshToken), 5 * 60_000)
+    pending.then(forget, () => refreshes.delete(refreshToken))
+  }
+  return pending.then((response) => response.clone())
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
@@ -51,7 +96,7 @@ async function buildTransport(
 ): Promise<Transport> {
   if (spec.type === 'remote') {
     const url = new URL(resolveUrl(spec, creds.values))
-    const options = { authProvider, requestInit: { headers: resolveHeaders(spec, creds.values) } }
+    const options = { authProvider, fetch: sharedRefreshFetch, requestInit: { headers: resolveHeaders(spec, creds.values) } }
     return spec.transport === 'sse' ? new SSEClientTransport(url, options) : new StreamableHTTPClientTransport(url, options)
   }
 
@@ -179,6 +224,7 @@ function connection(accountId: string, spec: ConnectorSpec, creds: () => Connect
     pending.then(
       (c) => {
         toolCounts.set(accountId, c.tools.length)
+        cacheTools(accountId, c.tools)
         setAccountError(accountId, undefined)
         hubEvents.emit('changed')
       },
@@ -200,23 +246,36 @@ export interface UpstreamAccount {
 
 const connect = (a: UpstreamAccount): Promise<Connection> => connection(a.id, a.spec, a.loadCredentials, a.saveCredentials)
 
-/** Tools of an account, or null if it can't be reached within `waitMs`. */
+/**
+ * Tools of an account: live when it answers within `waitMs`, otherwise those of its last successful
+ * connection (calls then wait for the connection). Null only if it never connected.
+ */
 export async function toolsFor(account: UpstreamAccount, waitMs: number): Promise<Tool[] | null> {
+  const cached = cachedTools(account.id)
   try {
-    return (await withTimeout(connect(account), waitMs, 'timeout')).tools
+    // With a known list there is no need to keep Claude waiting long.
+    return (await withTimeout(connect(account), cached ? Math.min(waitMs, 5_000) : waitMs, 'timeout')).tools
   } catch {
-    return null
+    return cached
   }
 }
 
+/** Errors that are about the connection, not the call; the call is tried once more on a new connection. */
+const connectionProblem = (error: unknown): boolean =>
+  /closed|ECONN|EPIPE|socket|network|fetch failed|terminated|timed? ?out|not connected|session|404|502|503|504/i.test(
+    error instanceof Error ? error.message : String(error)
+  )
+
 export async function callTool(account: UpstreamAccount, name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-  const { client } = await connect(account)
-  try {
-    return (await client.callTool({ name, arguments: args })) as CallToolResult
-  } catch (error) {
-    // Drop the connection so the next call starts fresh (e.g. after a crashed process).
-    disconnect(account.id)
-    throw error
+  for (let attempt = 1; ; attempt++) {
+    const { client } = await connect(account)
+    try {
+      return (await client.callTool({ name, arguments: args })) as CallToolResult
+    } catch (error) {
+      // Drop the connection so the next call starts fresh (e.g. after a crashed process or a restarted server).
+      disconnect(account.id)
+      if (attempt >= 2 || !connectionProblem(error)) throw error
+    }
   }
 }
 
