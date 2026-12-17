@@ -19,7 +19,8 @@ const sh = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
  * Claude's MCP connection therefore comes back by itself after a crash, a hang or a quit.
  */
 function script(appPath: string, port: number, stateFile: string): string {
-  const exe = `${appPath}/Contents/MacOS/`
+  // The brackets keep pgrep and pkill from matching this script's own command line, which contains the path.
+  const exe = `${appPath}/Contents/MacOS/`.replace(/^\/(.)/, '/[$1]')
   return [
     `code=$(/usr/bin/curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:${port}/mcp)`,
     `case "$code" in 2??|4??) echo 0 > ${sh(stateFile)}; exit 0;; esac`,
