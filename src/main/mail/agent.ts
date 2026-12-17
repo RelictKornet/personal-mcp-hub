@@ -27,6 +27,8 @@ const RUN_TIMEOUT_MS = 5 * 60_000
 const MAX_BUDGET_USD = '0.50'
 // The hub checks Mail only when the Mail rule signals new mail: shortly after, and once more later.
 const SWEEP_DELAY_MS = 8_000
+// Mail is slow to list a large inbox, above all when catching up on weeks.
+const SWEEP_TIMEOUT_MS = 5 * 60_000
 // A check always looks back a day; after a gap (Mac off, Mail or the hub closed) it looks back to the
 // last successful check, at most 30 days. Mail older than a day is only taken if it is still unread:
 // what the user already read they handled themselves.
@@ -409,7 +411,7 @@ async function sweep(): Promise<void> {
     const lastSweep = Number(db.getSetting('mail_last_sweep') ?? enabledAt)
     const since = Math.max(enabledAt, Math.min(lastSweep, startedAt - RECENT_S * 1000))
     const lookback = Math.min(MAX_LOOKBACK_S, (startedAt - since) / 1000 + 60)
-    const [nowLine, ...lines] = (await mailScript(recentMessagesScript(lookback))).split('\n')
+    const [nowLine, ...lines] = (await mailScript(recentMessagesScript(lookback), undefined, SWEEP_TIMEOUT_MS)).split('\n')
     const now = Number(nowLine)
     for (const line of lines) {
       const [offset, mailId, messageId = '', read = 'false'] = line.split('\t')

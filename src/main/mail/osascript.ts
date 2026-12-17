@@ -4,9 +4,9 @@ import { promisify } from 'node:util'
 const run = promisify(execFile)
 
 /** Runs an AppleScript that talks to Mail, with a readable error when the hub may not control Mail. */
-export async function mailScript(script: string, maxBuffer = 10 * 1024 * 1024): Promise<string> {
+export async function mailScript(script: string, maxBuffer = 10 * 1024 * 1024, timeout = 60_000): Promise<string> {
   try {
-    const { stdout } = await run('/usr/bin/osascript', ['-e', script], { timeout: 60_000, maxBuffer })
+    const { stdout } = await run('/usr/bin/osascript', ['-e', script], { timeout, maxBuffer })
     return stdout
   } catch (error) {
     const stderr = (error as { stderr?: string }).stderr ?? ''

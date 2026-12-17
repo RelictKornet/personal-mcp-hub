@@ -56,22 +56,22 @@ end using terms from
  * AppleScript integers overflow at 2^29 and its date strings depend on the locale.
  */
 export function recentMessagesScript(seconds: number): string {
+  // Each property is fetched for all messages at once: one request to Mail instead of four per message.
   return `set nowEpoch to (do shell script "date +%s")
 tell application "Mail"
 	set nowDate to current date
-	set recent to (messages of inbox whose date received > (nowDate - ${Math.ceil(seconds)}))
-	set out to ""
-	repeat with m in recent
-		try
-			set messageId to ""
-			try
-				set messageId to message id of m
-			end try
-			set offsetSeconds to ((date received of m) - nowDate) as integer
-			set out to out & offsetSeconds & tab & (id of m) & tab & messageId & tab & ((read status of m) as string) & linefeed
-		end try
-	end repeat
+	set recent to (a reference to (messages of inbox whose date received > (nowDate - ${Math.ceil(seconds)})))
+	set msgIds to id of recent
+	set recvTimes to date received of recent
+	set msgKeys to message id of recent
+	set readFlags to read status of recent
 end tell
+set out to ""
+repeat with i from 1 to count of msgIds
+	try
+		set out to out & (((item i of recvTimes) - nowDate) as integer) & tab & (item i of msgIds) & tab & (item i of msgKeys) & tab & ((item i of readFlags) as string) & linefeed
+	end try
+end repeat
 return nowEpoch & linefeed & out`
 }
 
