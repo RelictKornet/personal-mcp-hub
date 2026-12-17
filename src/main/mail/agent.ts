@@ -427,7 +427,9 @@ async function sweep(): Promise<void> {
     }
     incoming.sort((a, b) => a.received - b.received || a.mailId - b.mailId)
     lastSweepError = ''
-    db.setSetting('mail_last_sweep', String(startedAt))
+    // Only as far as everything found is processed: queued mail lost to a restart is found again.
+    const pending = incoming[0]
+    db.setSetting('mail_last_sweep', String(pending ? Math.min(startedAt, pending.received * 1000 - 1_000) : startedAt))
   } catch (error) {
     const message = (error as Error).message
     // Reported once, not on every poll.
