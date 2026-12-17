@@ -230,8 +230,8 @@ export interface MailAgentStatus {
   filesFolder: string
   /** Whether the Mail rule script is installed. */
   scriptInstalled: boolean
-  /** Processed emails get a red background in Mail. */
-  markProcessed: boolean
+  /** Processed emails are marked as read in Mail. */
+  markRead: boolean
   /** A long-lived Claude token is set for the agent's runs. */
   hasClaudeToken: boolean
   /** The last runs failed because Claude Code is signed out. */
@@ -243,7 +243,7 @@ export interface MailAgentStatus {
   runs: MailRun[]
 }
 
-export type MailAgentChanges = Partial<{ enabled: boolean; prompt: string; model: string; destinations: string[]; markProcessed: boolean }>
+export type MailAgentChanges = Partial<{ enabled: boolean; prompt: string; model: string; destinations: string[]; markRead: boolean }>
 
 export interface HubState {
   server: ServerStatus

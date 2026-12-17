@@ -125,10 +125,10 @@ end tell`
 }
 
 /**
- * Gives inbox messages a red background in Mail, so unprocessed ones stand out. Messages that left
- * the inbox are skipped. Returns how many were marked.
+ * Marks inbox messages as read in Mail, so processed ones look handled and only unprocessed ones
+ * keep their unread dot. Messages that left the inbox are skipped. Returns how many were marked.
  */
-export function markProcessedScript(mailIds: number[]): string {
+export function markReadScript(mailIds: number[]): string {
   const ids = mailIds.map((id) => Math.trunc(id)).filter((id) => id > 0)
   return `set marked to 0
 tell application "Mail"
@@ -136,7 +136,7 @@ tell application "Mail"
 		try
 			set found to (messages of inbox whose id is (targetId as integer))
 			if found is not {} then
-				set background color of (item 1 of found) to red
+				set read status of (item 1 of found) to true
 				set marked to marked + 1
 			end if
 		end try

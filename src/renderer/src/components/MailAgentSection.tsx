@@ -225,11 +225,11 @@ export function MailAgentSection({ agent, onOpenRun }: { agent: MailAgentStatus;
             <label className="check">
               <input
                 type="checkbox"
-                checked={agent.markProcessed}
+                checked={agent.markRead}
                 disabled={busy !== null}
-                onChange={() => void update({ markProcessed: !agent.markProcessed })}
+                onChange={() => void update({ markRead: !agent.markRead })}
               />
-              <span>Color processed emails red, so unprocessed ones stand out</span>
+              <span>Mark processed emails as read, so only unprocessed ones keep the unread dot</span>
             </label>
           </dd>
 

@@ -9,7 +9,7 @@ import { findClaudeCli, SERVER_NAME } from '../claude'
 import * as db from '../db'
 import { loginShellPath } from '../executables'
 import { hubEvents } from '../status'
-import { markProcessedScript, mailRuleScript, messageByIdScript, recentMessagesScript, selectedMessageScript } from './applescript'
+import { markReadScript, mailRuleScript, messageByIdScript, recentMessagesScript, selectedMessageScript } from './applescript'
 import { deleteSecret, getSecret, setSecret } from '../keychain'
 import { filesFolder } from './files'
 import { mailScript } from './osascript'
@@ -167,8 +167,8 @@ function settings() {
     enabled: db.getSetting('mail_enabled') === '1',
     prompt: db.getSetting('mail_prompt') ?? DEFAULT_PROMPT,
     model: db.getSetting('mail_model') ?? 'sonnet',
-    // Processed emails get a red background in Mail, so unprocessed ones stand out. On unless turned off.
-    markProcessed: db.getSetting('mail_mark_processed') !== '0',
+    // Processed emails are marked as read in Mail, so only unprocessed ones keep their unread dot. On unless turned off.
+    markRead: db.getSetting('mail_mark_read') !== '0',
     destinations: JSON.parse(db.getSetting('mail_destinations') ?? '["google-tasks"]') as string[]
   }
 }
@@ -205,7 +205,7 @@ export async function mailAgentStatus(): Promise<MailAgentStatus> {
     })),
     filesFolder: filesFolder(),
     scriptInstalled: await exists(join(SCRIPT_DIR, SCRIPT_NAME)),
-    markProcessed: s.markProcessed,
+    markRead: s.markRead,
     hasClaudeToken: hasClaudeToken(),
     signedOut: signedOut,
     failedCount: db.failedMailRuns().length,
@@ -226,9 +226,9 @@ export function updateMailAgent(changes: MailAgentChanges): void {
   db.setSetting('mail_enabled', next.enabled ? '1' : '0')
   db.setSetting('mail_prompt', next.prompt)
   db.setSetting('mail_model', next.model)
-  if (changes.markProcessed !== undefined) {
-    db.setSetting('mail_mark_processed', changes.markProcessed ? '1' : '0')
-    if (changes.markProcessed) void markAllProcessed()
+  if (changes.markRead !== undefined) {
+    db.setSetting('mail_mark_read', changes.markRead ? '1' : '0')
+    if (changes.markRead) void markAllRead()
   }
   // Only local abilities are kept here; apps are allowed per account.
   db.setSetting('mail_destinations', JSON.stringify(next.destinations.filter((id) => DESTINATIONS.some((d) => d.id === id && d.local))))
@@ -308,7 +308,8 @@ export function retryMailRun(id: number): void {
 
 /** Retries temporary failures now and then; while Claude Code is signed out, only one email tests whether it is back. */
 function autoRetry(): void {
-  if (!settings().enabled || busy) return
+  // Queued even while busy: the queue takes them in turn.
+  if (!settings().enabled) return
   if (signedOut) {
     const probe = db.failedMailRuns().find((r) => isAuthError(r.summary))
     if (probe && !retries.includes(probe.id)) {
@@ -322,20 +323,20 @@ function autoRetry(): void {
 
 const mailIdOf = (email: string): number => Number(header(email, 'Mail-ID')) || 0
 
-/** Colors the message of a processed email red in Mail. */
-async function markProcessed(email: string): Promise<void> {
+/** Marks the message of a processed email as read in Mail. */
+async function markRead(email: string): Promise<void> {
   const id = mailIdOf(email)
-  if (!id || !settings().markProcessed) return
-  await mailScript(markProcessedScript([id])).catch(() => undefined)
+  if (!id || !settings().markRead) return
+  await mailScript(markReadScript([id])).catch(() => undefined)
 }
 
-/** Colors every processed email still in the inbox red, e.g. when the setting is turned on. */
-async function markAllProcessed(): Promise<void> {
+/** Marks every processed email still in the inbox as read, e.g. when the setting is turned on. */
+async function markAllRead(): Promise<void> {
   const ids = [...new Set(db.doneMailRunEmails().map(mailIdOf).filter((id) => id > 0))]
   for (let i = 0; i < ids.length; i += 40) {
-    await mailScript(markProcessedScript(ids.slice(i, i + 40))).catch(() => undefined)
+    await mailScript(markReadScript(ids.slice(i, i + 40))).catch(() => undefined)
   }
-  db.setSetting('mail_marked_all', '1')
+  db.setSetting('mail_read_all', '1')
 }
 
 export async function startMailAgent(dataDir: string, server: { url: string; token: string }): Promise<void> {
@@ -354,8 +355,8 @@ export async function startMailAgent(dataDir: string, server: { url: string; tok
   watcher = watch(inboxDir, () => void onRuleTrigger())
   // Handles mail that arrived while the hub was closed.
   await onRuleTrigger()
-  // Emails processed before marking existed get their color once.
-  if (settings().markProcessed && db.getSetting('mail_marked_all') !== '1') void markAllProcessed()
+  // Emails processed before marking existed are marked as read once.
+  if (settings().markRead && db.getSetting('mail_read_all') !== '1') void markAllRead()
   // Emails that failed for a temporary reason (e.g. while the hub was closed or offline) get another try.
   signedOut = db.failedMailRuns().some((r) => isAuthError(r.summary))
   setTimeout(autoRetry, 30_000)
@@ -509,7 +510,7 @@ async function processEmail(email: string, retryOf?: number): Promise<void> {
   }
   hubEvents.emit('changed')
   if (succeeded) {
-    await markProcessed(email)
+    await markRead(email)
     // Claude Code works (again): emails that failed while it was signed out are processed now.
     if (signedOut) {
       signedOut = false
