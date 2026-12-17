@@ -495,8 +495,11 @@ export async function checkSignIns(): Promise<void> {
     if (integration?.kind !== 'native' || integration.service.auth.type !== 'oauth') continue
     await accessToken(account, integration.service, true).catch(() => undefined)
   }
-  // Connectors that failed to connect (e.g. offline at start) get another try.
-  warmUpConnectors()
+  // Connectors use their sign-in now, so it is refreshed in time; ones that failed get another try.
+  for (const integration of listIntegrations()) {
+    if (integration.kind !== 'connector') continue
+    for (const account of db.listAccounts(integration.id)) await upstream.keepAlive(upstreamAccount(account, integration))
+  }
 }
 
 /** Opens connections to all connector apps in the background so tool lists are ready. */

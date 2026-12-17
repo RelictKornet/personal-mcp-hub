@@ -279,6 +279,22 @@ export async function callTool(account: UpstreamAccount, name: string, args: Rec
   }
 }
 
+/**
+ * Talks to the server so its sign-in is used and refreshed even when Claude has not needed the app for
+ * a while, and keeps the stored tool list current. A dropped connection is opened again.
+ */
+export async function keepAlive(account: UpstreamAccount): Promise<void> {
+  try {
+    const c = await connect(account)
+    c.tools = await withTimeout(listAllTools(c.client), REMOTE_TIMEOUT_MS, 'The server did not respond in time.')
+    toolCounts.set(account.id, c.tools.length)
+    cacheTools(account.id, c.tools)
+  } catch {
+    disconnect(account.id)
+    warmUp(account)
+  }
+}
+
 export function warmUp(account: UpstreamAccount): void {
   void connect(account).catch(() => undefined)
 }
