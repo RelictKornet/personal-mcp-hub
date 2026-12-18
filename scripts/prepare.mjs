@@ -1,7 +1,9 @@
 // Runs after `npm install` and before every build, on any Mac:
 // 1. Fetches the Keychain module for both Intel and Apple silicon. npm installs only the one for this
 //    Mac, but the app is built universal, so it runs on every Mac.
-// 2. Copies your private additions from the app's data folder into src/main/private/ (ignored by git),
+// 2. Keeps build folders out of iCloud Drive (e.g. a clone in ~/Documents): iCloud tags their files while
+//    the app is signed, and codesign refuses tagged files. It also saves uploading node_modules.
+// 3. Copies your private additions from the app's data folder into src/main/private/ (ignored by git),
 //    so they are built into your copy. Your setup never lives in the repository.
 import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
@@ -38,6 +40,18 @@ function fetchKeyringBinaries() {
   }
 }
 
+function keepBuildFoldersLocal() {
+  for (const name of ['node_modules', 'out', 'dist']) {
+    const dir = join(root, name)
+    mkdirSync(dir, { recursive: true })
+    try {
+      execFileSync('xattr', ['-w', 'com.apple.fileprovider.ignore#P', '1', dir])
+    } catch {
+      // Not supported here (older macOS or another file system): nothing to do.
+    }
+  }
+}
+
 function copyPrivateAdditions() {
   const source = process.env.HUB_PRIVATE_DIR || join(homedir(), 'Library/Application Support/Personal MCP Hub/private')
   if (!existsSync(source)) return
@@ -54,5 +68,6 @@ function copyPrivateAdditions() {
 
 if (process.platform === 'darwin') {
   fetchKeyringBinaries()
+  keepBuildFoldersLocal()
   copyPrivateAdditions()
 }

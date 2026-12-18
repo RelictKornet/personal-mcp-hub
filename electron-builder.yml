@@ -2,6 +2,7 @@ appId: local.personal-mcp-hub
 productName: Personal MCP Hub
 directories:
   buildResources: build
+afterPack: scripts/after-pack.cjs
 files:
   - out/**
   - package.json

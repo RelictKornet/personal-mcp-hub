@@ -11,8 +11,8 @@
     "build": "node scripts/prepare.mjs && electron-vite build",
     "start": "node scripts/prepare.mjs && electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "dist": "npm run build && electron-builder --mac",
-    "dist:app": "npm run build && electron-builder --mac --universal --dir"
+    "dist": "npm run build && node -e \"for (const d of ['mac-universal','mac-universal-x64-temp','mac-universal-arm64-temp']) require('fs').rmSync('dist/'+d,{recursive:true,force:true})\" && electron-builder --mac",
+    "dist:app": "npm run build && node -e \"for (const d of ['mac-universal','mac-universal-x64-temp','mac-universal-arm64-temp']) require('fs').rmSync('dist/'+d,{recursive:true,force:true})\" && electron-builder --mac --universal --dir"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
