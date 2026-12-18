@@ -467,7 +467,7 @@ export function accountNotes(account: AccountInfo, caller?: Caller): string[] {
 }
 
 export async function removeAccount(accountId: string): Promise<void> {
-  const { account, integration } = requireAccount(accountId)
+  const { integration } = requireAccount(accountId)
   if (integration.kind === 'native' && integration.service.auth.type === 'oauth') {
     const tokens = getJsonSecret<NativeCredentials>(credentialsKey(accountId))?.tokens
     if (tokens) await getProvider(integration.service.auth.provider).revoke(tokens)
