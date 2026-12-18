@@ -126,6 +126,17 @@ a {
   margin-bottom: 12px;
 }
 
+.section-head.wrap {
+  flex-wrap: wrap;
+}
+
+.section-head .scan-note {
+  flex-basis: 100%;
+  margin-top: 6px;
+  font-size: 12px;
+  text-align: right;
+}
+
 h2 {
   font-size: 15px;
   font-weight: 600;
@@ -1929,4 +1940,9 @@ label {
 
 .access.admin select {
   color: var(--bad);
+}
+
+.setup-help {
+  margin: 0 0 8px;
+  font-size: 12px;
 }

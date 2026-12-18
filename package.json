@@ -2,15 +2,17 @@
   "name": "personal-mcp-hub",
   "productName": "Personal MCP Hub",
   "version": "0.1.0",
-  "description": "Local MCP server that exposes your Google accounts to Claude Code",
+  "description": "Local MCP server that connects Claude Code to your Google, Notion, Apple Mail and local-folder accounts",
   "main": "out/main/index.js",
   "private": true,
   "scripts": {
-    "dev": "electron-vite dev",
-    "build": "electron-vite build",
-    "start": "electron-vite preview",
+    "postinstall": "node scripts/prepare.mjs",
+    "dev": "node scripts/prepare.mjs && electron-vite dev",
+    "build": "node scripts/prepare.mjs && electron-vite build",
+    "start": "node scripts/prepare.mjs && electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
-    "dist": "electron-vite build && electron-builder --mac"
+    "dist": "npm run build && electron-builder --mac",
+    "dist:app": "npm run build && electron-builder --mac --universal --dir"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

@@ -3,3 +3,8 @@ out/
 dist/
 .DS_Store
 src/main/private/
+# Your setup never goes into the repository: data, secrets and private additions stay on your Mac.
+*.hubsetup
+*.db
+*.db-*
+.env*

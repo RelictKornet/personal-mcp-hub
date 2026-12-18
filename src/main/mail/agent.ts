@@ -9,7 +9,15 @@ import { findClaudeCli, SERVER_NAME } from '../claude'
 import * as db from '../db'
 import { loginShellPath } from '../executables'
 import { hubEvents } from '../status'
-import { markReadScript, mailRuleScript, messageByIdScript, recentMessagesScript, selectedMessageScript } from './applescript'
+import {
+  checkMailScript,
+  markReadScript,
+  mailRuleScript,
+  messageByIdScript,
+  recentMessagesScript,
+  selectedMessageScript,
+  unreadMessagesScript
+} from './applescript'
 import { deleteSecret, getSecret, setSecret } from '../keychain'
 import { filesFolder } from './files'
 import { mailScript } from './osascript'
@@ -34,6 +42,11 @@ const SWEEP_TIMEOUT_MS = 5 * 60_000
 // what the user already read they handled themselves.
 const RECENT_S = 24 * 60 * 60
 const MAX_LOOKBACK_S = 30 * 24 * 60 * 60
+// "Scan unread emails" waits this long after asking Mail for new mail, so read marks from other devices are in.
+const SCAN_SETTLE_MS = 10_000
+const SCAN_SETTLE_LAUNCHED_MS = 30_000
+// Above this many emails the scan asks before processing them.
+const SCAN_CONFIRM_ABOVE = 20
 
 /**
  * What the agent may do, and the hub tools that needs. `local` ones need no connected account.
@@ -141,8 +154,9 @@ let inboxDir = ''
 let workDir = ''
 let hub = { url: '', token: '' }
 let watcher: FSWatcher | null = null
-// New inbox messages, kept sorted by when Mail received them.
-const incoming: { key: string; received: number; mailId: number }[] = []
+// New inbox messages, kept sorted by when Mail received them. `manual` ones come from "Scan unread emails"
+// and are processed even while the agent is off.
+const incoming: { key: string; received: number; mailId: number; manual?: boolean }[] = []
 const queuedKeys = new Set<string>()
 // Text from "Process selected email"; runs before incoming mail.
 const manual: string[] = []
@@ -164,6 +178,7 @@ let sweeping = false
 let sweepAgain = false
 let sweepTimer: NodeJS.Timeout | null = null
 let lastSweepError = ''
+let scanning = false
 // Email runs whose chat is answering right now; one reply at a time per email.
 const chatting = new Set<number>()
 
@@ -215,6 +230,7 @@ export async function mailAgentStatus(): Promise<MailAgentStatus> {
     signedOut: signedOut,
     failedCount: db.failedMailRuns().length,
     busy,
+    scanning,
     queued: incoming.length + manual.length + retries.length,
     runs: db.listMailRuns(20)
   }
@@ -258,6 +274,53 @@ export async function processSelectedEmail(): Promise<void> {
   if (!text.trim()) throw new Error('Select an email in Mail first.')
   manual.push(text)
   void drain()
+}
+
+/**
+ * Processes every unread inbox email not yet handled on this Mac, whether the agent is on or not.
+ * For when the automatic agent on another device stopped: what it processed is marked as read, so
+ * unread mail is what is left. `confirm` is asked before processing more than a few at once.
+ * Resolves with how many emails were queued.
+ */
+export async function scanUnreadEmails(confirm: (count: number) => Promise<boolean>): Promise<number> {
+  if (scanning) throw new Error('Already scanning Mail.')
+  if (!(await findClaudeCli())) throw new Error('Claude Code is not installed on this Mac. Install it and sign in, then scan again.')
+  if (activeDestinations(settings().destinations).length === 0) {
+    throw new Error('The email agent may not use anything yet: give it access to an account first (Email agent page).')
+  }
+  scanning = true
+  hubEvents.emit('changed')
+  try {
+    const wasRunning = (await mailScript(checkMailScript())).trim() === 'true'
+    await new Promise((resolve) => setTimeout(resolve, wasRunning ? SCAN_SETTLE_MS : SCAN_SETTLE_LAUNCHED_MS))
+    const [nowLine, ...lines] = (await mailScript(unreadMessagesScript(), undefined, SWEEP_TIMEOUT_MS)).split('\n')
+    const now = Number(nowLine)
+    const found: typeof incoming = []
+    for (const line of lines) {
+      const [offset, mailId, messageId = ''] = line.split('\t')
+      if (!mailId) continue
+      const key = messageId.trim() || `mail-id:${mailId}`
+      // Already processed (or failed) on this Mac, or queued: "Retry failed" handles failures.
+      if (queuedKeys.has(key) || db.isMailSeen(key) || found.some((f) => f.key === key)) continue
+      found.push({ key, received: now + Number(offset), mailId: Number(mailId), manual: true })
+    }
+    if (found.length === 0) return 0
+    if (found.length > SCAN_CONFIRM_ABOVE && !(await confirm(found.length))) return 0
+    let added = 0
+    for (const item of found) {
+      // A check of Mail may have queued it meanwhile.
+      if (queuedKeys.has(item.key)) continue
+      queuedKeys.add(item.key)
+      incoming.push(item)
+      added++
+    }
+    incoming.sort((a, b) => a.received - b.received || a.mailId - b.mailId)
+    void drain()
+    return added
+  } finally {
+    scanning = false
+    hubEvents.emit('changed')
+  }
 }
 
 function hasClaudeToken(): boolean {
@@ -428,7 +491,7 @@ async function sweep(): Promise<void> {
     incoming.sort((a, b) => a.received - b.received || a.mailId - b.mailId)
     lastSweepError = ''
     // Only as far as everything found is processed: queued mail lost to a restart is found again.
-    const pending = incoming[0]
+    const pending = incoming.find((i) => !i.manual)
     db.setSetting('mail_last_sweep', String(pending ? Math.min(startedAt, pending.received * 1000 - 1_000) : startedAt))
   } catch (error) {
     const message = (error as Error).message
@@ -448,7 +511,7 @@ async function sweep(): Promise<void> {
   void drain()
 }
 
-const nextItem = (): { key: string; mailId: number } | { text: string } | { runId: number } | undefined => {
+const nextItem = (): { key: string; mailId: number; manual?: boolean } | { text: string } | { runId: number } | undefined => {
   const text = manual.shift()
   if (text !== undefined) return { text }
   const runId = retries.shift()
@@ -474,7 +537,7 @@ async function drain(): Promise<void> {
       }
       if ('key' in item) {
         queuedKeys.delete(item.key)
-        if (!settings().enabled) continue
+        if (!settings().enabled && !item.manual) continue
         text = await mailScript(messageByIdScript(item.mailId)).catch(() => '')
         // Marked before running, so a crash can't create the same task twice.
         if (!text.trim() || !db.markMailSeen(item.key)) continue

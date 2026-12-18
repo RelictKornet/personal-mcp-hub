@@ -623,7 +623,7 @@ export const driveService: ServiceDefinition = {
         fileId,
         with: z.enum(['user', 'domain', 'anyone']).default('user'),
         email: z.string().optional().describe('For "user": the person\'s email.'),
-        domain: z.string().optional().describe('For "domain": e.g. tum.de.'),
+        domain: z.string().optional().describe('For "domain": e.g. example.com.'),
         role: z.enum(['reader', 'commenter', 'writer']).default('reader'),
         notify: z.boolean().default(true).describe('For "user": send them an email.')
       },

@@ -23,27 +23,52 @@ A small macOS app that connects your apps and accounts and exposes them to Claud
 
 Everything runs locally. Credentials (OAuth tokens, API keys) live in the macOS Keychain (service "Personal MCP Hub").
 Only non-secret metadata is kept in SQLite at `~/Library/Application Support/Personal MCP Hub/hub.db`.
-The app starts empty: no entities, no accounts.
+The app starts empty: no entities, no accounts. See [Your setup stays on your Mac](#your-setup-stays-on-your-mac).
 
 ## Run
 
-Requires macOS, Node.js 22+ and [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
+Requires macOS (Intel or Apple silicon), Node.js 22+ and [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
 
 ```sh
 npm install
-npm run dev     # development with hot reload
-npm start       # build and run the production bundle
-npm run dist    # build dist/Personal MCP Hub-<version>.dmg (unsigned)
+npm run dev       # development with hot reload
+npm start         # build and run the production bundle
+npm run dist      # dist/Personal MCP Hub-<version>-universal.dmg and .zip, for any Mac
+npm run dist:app  # only the app: dist/mac-universal/Personal MCP Hub.app
 ```
 
+The build is universal (runs natively on Intel and Apple silicon) and ad-hoc signed, so no Apple developer account
+is needed. `npm install` fetches the Keychain module for both chip types (`scripts/prepare.mjs`). A copy built on
+your own Mac just opens. A copy downloaded or AirDropped from elsewhere is blocked by Gatekeeper the first time:
+right-click the app → **Open**, or run `xattr -dr com.apple.quarantine "/Applications/Personal MCP Hub.app"`.
+After each new build macOS asks once for the Keychain password: click **Always Allow**.
+
 The app keeps running when its window is closed so the MCP server stays reachable. Quit it with ⌘Q.
+
+## Your setup stays on your Mac
+
+The code contains nothing of your setup, and the repository never gets any of it:
+
+| What | Where |
+| --- | --- |
+| Sign-ins, OAuth tokens, API keys, the Google client, the Claude token | macOS Keychain, service "Personal MCP Hub" |
+| Entities, accounts, categories, access, settings, email history | `~/Library/Application Support/Personal MCP Hub/hub.db` |
+| Private additions (your own tools, a built-in Google client) | `~/Library/Application Support/Personal MCP Hub/private/*.ts` |
+
+**Moving to another Mac:** on the home screen under **Setup**, click **Export…**, choose a password, and copy the
+`.hubsetup` file to the other Mac (AirDrop, USB stick). There, install the hub, click **Import…** and enter the
+password. The file is encrypted (AES-256-GCM, key from scrypt) and holds all of the above. Folder paths under your
+home folder are adjusted to the new Mac. The email agent stays off on the imported Mac so two Macs never handle the
+same emails: switch it on there, or use **Scan unread emails** when the other Mac's agent stopped. Re-register with
+Claude Code on the new Mac (Claude Code page). Never commit a `.hubsetup` file (`.gitignore` excludes it).
 
 ## Google sign-in
 
 Google needs an OAuth client to let an app sign in. There are two ways:
 
 - **A build with a built-in client:** whoever builds the app can put a client into
-  `src/main/private/google-client.ts` (ignored by git), so the people using that build just sign in:
+  `~/Library/Application Support/Personal MCP Hub/private/google-client.ts` (never in the repository), so the people
+  using that build just sign in:
 
   ```ts
   import type { HubExtension } from '../extensions'
@@ -162,7 +187,8 @@ src/
     oauth/                OAuth providers for built-in services (google.ts: loopback + PKCE)
     services/             built-in services: one file each with auth + tools
     connectors/           remote MCP servers such as Notion: OAuth (oauth.ts), client connections (upstream.ts)
-    private/              your own additions, ignored by git (see below)
+    setup.ts              export/import of the whole setup as one encrypted file
+    private/              your own additions, copied in at build time, ignored by git (see below)
   preload/                contextBridge API exposed to the UI
   renderer/               React UI
   shared/types.ts         types shared by main and renderer
@@ -183,5 +209,8 @@ The hub adds the `account` parameter, account resolution, limits, error handling
 ### Private additions
 
 Tools that only make sense for you, such as tools for one specific team spreadsheet, go into
-`src/main/private/*.ts`. That folder is ignored by git. Each file exports `extension: HubExtension`
-(see `src/main/extensions.ts`) with extra Google Sheets tools or email agent permissions, and is built into your copy only.
+`~/Library/Application Support/Personal MCP Hub/private/*.ts` (or the folder in `HUB_PRIVATE_DIR`). Each file exports
+`extension: HubExtension` (see `src/main/extensions.ts`) with extra Google Sheets tools, email agent permissions or a
+built-in Google client. Every install and build copies them into `src/main/private/`, which git ignores, so they are
+built into your copy only. Write their imports as if the file sat in `src/main/private/` (e.g. `'../extensions'`).
+They travel with **Export…/Import…**.

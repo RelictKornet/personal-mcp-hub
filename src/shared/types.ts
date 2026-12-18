@@ -239,6 +239,8 @@ export interface MailAgentStatus {
   /** Failed emails that can be processed again. */
   failedCount: number
   busy: boolean
+  /** "Scan unread emails" is looking through Mail. */
+  scanning: boolean
   queued: number
   runs: MailRun[]
 }
@@ -292,6 +294,12 @@ export interface HubApi {
   showFilesFolder(): Promise<void>
   installMailScript(): Promise<void>
   processSelectedEmail(): Promise<void>
+  /** Processes every unread inbox email not handled on this Mac yet; resolves with how many were queued. */
+  scanUnreadEmails(): Promise<number>
+  /** Saves the whole setup as a password-encrypted file; resolves with its path, or null when cancelled. */
+  exportSetup(password: string): Promise<string | null>
+  /** Replaces this Mac's setup with an exported one and restarts; resolves false when cancelled. */
+  importSetup(password: string): Promise<boolean>
   /** Processes all failed emails again; resolves with how many were queued. */
   retryFailedMailRuns(): Promise<number>
   retryMailRun(id: number): Promise<void>

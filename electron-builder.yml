@@ -6,8 +6,16 @@ files:
   - out/**
   - package.json
 mac:
+  # Universal: runs natively on Intel and Apple silicon Macs.
   target:
     - target: dmg
+      arch: universal
     - target: zip
+      arch: universal
+  # The keychain module ships one file per architecture; both are in each half, so they need no merging.
+  x64ArchFiles: "**/node_modules/@napi-rs/keyring-darwin-*/*.node"
   category: public.app-category.developer-tools
-  identity: null
+  # Ad-hoc signature: no Apple developer account needed, and Apple silicon Macs only run signed code.
+  identity: "-"
+  # Hardened runtime only matters for notarized apps; with an ad-hoc signature it can stop the app from launching.
+  hardenedRuntime: false

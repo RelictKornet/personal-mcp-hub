@@ -1,10 +1,116 @@
 import { useState } from 'react'
 import type { AccountInfo, HubState, IntegrationInfo } from '@shared/types'
-import { timeAgo } from '../util'
+import { errorMessage, timeAgo } from '../util'
 import { AppIcon } from './AppIcon'
 import { IntegrationCard } from './IntegrationCard'
 import { DeleteButton, NameForm, NavRow, PageHead } from './Nav'
 import { TodoList } from './TodoList'
+
+/**
+ * Processes every unread email in Mail's inbox not handled on this Mac yet, even while the agent is off:
+ * for when the automatic agent on another device stopped.
+ */
+function ScanUnreadButton({ scanning }: { scanning: boolean }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
+  const working = busy || scanning
+  const scan = async () => {
+    setBusy(true)
+    setNote(null)
+    try {
+      const queued = await window.hub.scanUnreadEmails()
+      setNote({ text: queued ? `Processing ${plural(queued, 'unread email')}…` : 'No unread emails left to process.' })
+    } catch (error) {
+      setNote({ text: errorMessage(error), error: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <button
+        className="btn small"
+        disabled={working}
+        title="Checks Mail and processes every unread inbox email not handled yet, even when the email agent is off"
+        onClick={() => void scan()}
+      >
+        {working ? 'Scanning Mail…' : 'Scan unread emails'}
+      </button>
+      {note && <p className={`scan-note ${note.error ? 'error' : 'muted'}`}>{note.text}</p>}
+    </>
+  )
+}
+
+/**
+ * Moves the whole setup to another Mac: one password-encrypted file with entities, accounts, sign-ins,
+ * settings, email history and private additions. Nothing of it is in the app's code.
+ */
+function SetupSection() {
+  const [mode, setMode] = useState<'export' | 'import' | null>(null)
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
+  const close = () => (setMode(null), setPassword(''))
+  const run = async () => {
+    if (password.length < 8) return setNote({ text: 'Use a password of at least 8 characters.', error: true })
+    setBusy(true)
+    setNote(null)
+    try {
+      if (mode === 'export') {
+        const file = await window.hub.exportSetup(password)
+        if (file) setNote({ text: `Saved to ${file}. Keep it private: it holds your sign-ins.` })
+      } else if (await window.hub.importSetup(password)) {
+        setNote({ text: 'Imported. The hub restarts…' })
+      }
+      close()
+    } catch (error) {
+      setNote({ text: errorMessage(error), error: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <div className="section-head spaced">
+        <h2>Setup</h2>
+        {!mode && (
+          <span className="inline-note">
+            <button className="btn small ghost" onClick={() => (setNote(null), setMode('import'))}>Import…</button>
+            <button className="btn small" onClick={() => (setNote(null), setMode('export'))}>Export…</button>
+          </span>
+        )}
+      </div>
+      <p className="muted setup-help">
+        Your setup stays on this Mac. To use it on another Mac, export it here and import the file there.
+      </p>
+      {mode && (
+        <form
+          className="name-form"
+          onSubmit={(e) => {
+            e.preventDefault()
+            void run()
+          }}
+        >
+          <div className="name-row">
+            <input
+              autoFocus
+              type="password"
+              value={password}
+              placeholder={mode === 'export' ? 'Choose a password for the file' : 'Password of the setup file'}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), close())}
+            />
+            <button className="btn small primary" disabled={busy || !password}>
+              {busy ? 'Working…' : mode === 'export' ? 'Export' : 'Choose file…'}
+            </button>
+            <button type="button" className="btn small ghost" onClick={close}>Cancel</button>
+          </div>
+        </form>
+      )}
+      {note && <p className={`setup-help ${note.error ? 'error' : 'muted'}`}>{note.text}</p>}
+    </>
+  )
+}
 
 /** Accounts of every integration, with their integration. */
 const allAccounts = (state: HubState): { account: AccountInfo; integration: IntegrationInfo }[] =>
@@ -86,8 +192,9 @@ export function HomePage({
         </ul>
       )}
 
-      <div className="section-head spaced">
+      <div className="section-head spaced wrap">
         <h2>Automation</h2>
+        <ScanUnreadButton scanning={state.mailAgent.scanning} />
       </div>
       <ul className="nav-list">
         <NavRow
@@ -96,6 +203,7 @@ export function HomePage({
           meta={[
             state.mailAgent.enabled ? 'On' : 'Off',
             state.mailAgent.busy && 'working…',
+            state.mailAgent.queued > 0 && `${state.mailAgent.queued} queued`,
             state.mailAgent.runs[0] && `last email ${timeAgo(state.mailAgent.runs[0].startedAt)}`
           ]
             .filter(Boolean)
@@ -109,6 +217,8 @@ export function HomePage({
           onClick={onOpenClaude}
         />
       </ul>
+
+      <SetupSection />
     </>
   )
 }

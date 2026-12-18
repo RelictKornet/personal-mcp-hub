@@ -1,4 +1,4 @@
-import { Entry } from '@napi-rs/keyring'
+import { Entry, findCredentials } from '@napi-rs/keyring'
 
 // All secrets live in the macOS Keychain under this service name.
 const SERVICE = 'Personal MCP Hub'
@@ -56,4 +56,9 @@ export function getJsonSecret<T>(key: string): T | null {
 
 export function setJsonSecret(key: string, value: unknown): void {
   setSecret(key, JSON.stringify(value))
+}
+
+/** Every secret of the hub, for moving the setup to another Mac. */
+export function listSecrets(): { key: string; value: string }[] {
+  return findCredentials(SERVICE).map((c) => ({ key: c.account, value: c.password }))
 }

@@ -15,6 +15,7 @@ import { mcpEvents, startMcpServer } from './mcp/server'
 import { getProvider, listProviders } from './oauth'
 import { installKeepAlive } from './keepalive'
 import { hubEvents } from './status'
+import { applyPendingImport, exportSetup, finishImport, importSetup } from './setup'
 import type { AddTarget, HubState, MailAgentChanges, Placement, ServerStatus } from '@shared/types'
 
 const DEFAULT_PORT = 47821
@@ -191,6 +192,59 @@ function registerIpc(): void {
   })
   ipcMain.handle('install-mail-script', () => mailAgent.installMailScript())
   ipcMain.handle('process-selected-email', () => mailAgent.processSelectedEmail())
+  ipcMain.handle('scan-unread-emails', () =>
+    mailAgent.scanUnreadEmails(async (count) => {
+      const options = {
+        type: 'question' as const,
+        buttons: [`Process ${count} emails`, 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        message: `${count} unread emails in the inbox were not processed on this Mac.`,
+        detail: 'The email agent handles each one, oldest first, and marks it as read when done.'
+      }
+      const picked = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options)
+      return picked.response === 0
+    })
+  )
+  ipcMain.handle('export-setup', async (_e, password: string) => {
+    const stamp = new Date().toLocaleDateString('sv-SE')
+    const options = {
+      title: 'Export setup',
+      defaultPath: join(app.getPath('documents'), `Personal MCP Hub setup ${stamp}.hubsetup`),
+      filters: [{ name: 'Hub setup', extensions: ['hubsetup'] }]
+    }
+    const picked = window ? await dialog.showSaveDialog(window, options) : await dialog.showSaveDialog(options)
+    if (picked.canceled || !picked.filePath) return null
+    await exportSetup(picked.filePath, String(password ?? ''))
+    return picked.filePath
+  })
+  ipcMain.handle('import-setup', async (_e, password: string) => {
+    const options = {
+      title: 'Import setup',
+      properties: ['openFile'] as 'openFile'[],
+      filters: [{ name: 'Hub setup', extensions: ['hubsetup'] }]
+    }
+    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options)
+    const file = picked.canceled ? undefined : picked.filePaths[0]
+    if (!file) return false
+    const confirm = {
+      type: 'warning' as const,
+      buttons: ['Replace and restart', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      message: "Replace this Mac's setup with the imported one?",
+      detail:
+        'Entities, accounts, sign-ins, settings and email history on this Mac are replaced (the old database is kept as a backup). ' +
+        'The hub restarts. The email agent stays off on this Mac until you switch it on, so two Macs never handle the same emails.'
+    }
+    const answer = window ? await dialog.showMessageBox(window, confirm) : await dialog.showMessageBox(confirm)
+    if (answer.response !== 0) return false
+    await importSetup(file, String(password ?? ''))
+    app.relaunch()
+    quitting = true
+    setTimeout(() => app.exit(0), 300)
+    return true
+  })
   ipcMain.handle('retry-failed-mail-runs', () => mailAgent.retryFailedMailRuns())
   ipcMain.handle('retry-mail-run', (_e, id: number) => mailAgent.retryMailRun(Number(id)))
   ipcMain.handle('set-claude-token', (_e, token: string) => mailAgent.setClaudeToken(String(token ?? '')))
@@ -254,7 +308,12 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.whenReady().then(async () => {
+    const imported = await applyPendingImport(app.getPath('userData')).catch((error) => {
+      console.error('Imported setup not applied:', error)
+      return null
+    })
     db.openDatabase(app.getPath('userData'))
+    if (imported) finishImport(imported)
     bearerToken = await ensureBearerToken()
     const savedClient = db.getSetting('last_client')
     lastClient = savedClient ? JSON.parse(savedClient) : null

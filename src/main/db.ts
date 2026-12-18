@@ -444,6 +444,11 @@ export function deleteConnector(id: string): void {
   db.prepare('DELETE FROM connectors WHERE id = ?').run(id)
 }
 
+/** A consistent copy of the whole database, e.g. for moving the setup to another Mac. */
+export function snapshotDatabase(path: string): void {
+  db.exec(`VACUUM INTO '${path.replace(/'/g, "''")}'`)
+}
+
 export function getSetting(key: string): string | null {
   const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as { value: string } | undefined
   return row?.value ?? null

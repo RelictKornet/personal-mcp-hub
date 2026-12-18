@@ -75,6 +75,38 @@ end repeat
 return nowEpoch & linefeed & out`
 }
 
+/**
+ * Lists every unread inbox message, in the format of recentMessagesScript but without the read flag.
+ * Unread is what no device handled yet: the agent marks processed mail as read, and Mail syncs that.
+ */
+export function unreadMessagesScript(): string {
+  return `set nowEpoch to (do shell script "date +%s")
+tell application "Mail"
+	set nowDate to current date
+	set unread to (a reference to (messages of inbox whose read status is false))
+	set msgIds to id of unread
+	set recvTimes to date received of unread
+	set msgKeys to message id of unread
+end tell
+set out to ""
+repeat with i from 1 to count of msgIds
+	try
+		set out to out & (((item i of recvTimes) - nowDate) as integer) & tab & (item i of msgIds) & tab & (item i of msgKeys) & linefeed
+	end try
+end repeat
+return nowEpoch & linefeed & out`
+}
+
+/**
+ * Starts Mail if needed and has it fetch new mail, so read marks made on another device are in.
+ * Returns "true" when Mail was already running.
+ */
+export function checkMailScript(): string {
+  return `set wasRunning to application "Mail" is running
+tell application "Mail" to check for new mail
+return wasRunning as string`
+}
+
 /** Returns the inbox message with this Mail id, or "" when it is gone. */
 export function messageByIdScript(mailId: number): string {
   return `tell application "Mail"
